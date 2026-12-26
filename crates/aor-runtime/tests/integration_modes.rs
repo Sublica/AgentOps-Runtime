@@ -297,6 +297,150 @@ fn cli_check_dispatch_refuses_exclusive_resource_conflict() {
 }
 
 #[test]
+fn cli_toolcall_spellings_and_malformed_json_errors() {
+    let fixture = Fixture::new();
+    for spelling in ["tool-call", "tool_call", "toolcall"] {
+        let output = fixture.invoke(&["check", spelling], "");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        assert_eq!(output.status.code(), Some(0), "{spelling}: {stdout}");
+        assert!(stdout.lines().any(|line| line == "verdict: allow"));
+    }
+
+    for cmd in ["observe", "check"] {
+        let output = fixture.invoke(&[cmd, "tool-call", r#"{"tool":"read",}"#], "");
+        assert!(!output.status.success(), "{cmd} accepted malformed JSON");
+        assert!(
+            !matches!(output.status.code(), Some(0 | 10 | 20)),
+            "{cmd} returned a verdict exit code: {:?}",
+            output.status.code()
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid JSON detail"),
+            "{cmd} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("verdict:"));
+    }
+
+    let requests = ["tool-call", "tool_call", "toolcall"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            json!({
+                "id": i,
+                "method": "check",
+                "params": {"kind": kind, "detail": {"tool": "read"}}
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let replies = fixture.serve(&format!("{requests}\n"));
+    assert_eq!(replies.len(), 3);
+    for (i, reply) in replies.iter().enumerate() {
+        assert_eq!(result(reply, json!(i))["verdict"], "allow");
+    }
+}
+
+#[test]
+fn verify_to_close_round_trip_via_cli_and_sidecar() {
+    let fixture = Fixture::new();
+    let verify_req = json!({
+        "id": 1,
+        "method": "observe",
+        "params": {
+            "kind": "verify",
+            "detail": {
+                "command": "cargo test -p synthetic",
+                "task": "task-e2e",
+                "head_sha": "0123456789abcdef",
+                "result": "pass"
+            }
+        }
+    });
+    let replies = fixture.serve(&format!("{verify_req}\n"));
+    let bound = result(&replies[0], json!(1))["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|f| f["code"] == "verify.evidence_bound")
+        .expect("evidence bound finding");
+    let verification_id = bound["verification_id"]
+        .as_str()
+        .expect("verification_id string");
+    assert!(verification_id.starts_with("verify-"));
+    assert_eq!(
+        bound["evidence"]["artifact"],
+        "verify/task-e2e-0123456789abcdef.json"
+    );
+    assert_eq!(
+        bound["evidence"]["sha256"]
+            .as_str()
+            .expect("full sha256")
+            .len(),
+        64
+    );
+
+    // Explicit verification_id via CLI shorthand succeeds.
+    let explicit = fixture.invoke(
+        &[
+            "check",
+            "close",
+            "--task",
+            "task-e2e",
+            "--verification",
+            verification_id,
+        ],
+        "",
+    );
+    let explicit_stdout = String::from_utf8(explicit.stdout).expect("UTF-8 stdout");
+    assert_eq!(explicit.status.code(), Some(0), "{explicit_stdout}");
+    assert!(explicit_stdout.contains("close.verified"));
+
+    // Auto-resolved unambiguous verification_id via CLI shorthand succeeds.
+    let auto = fixture.invoke(&["check", "close", "--task", "task-e2e"], "");
+    let auto_stdout = String::from_utf8(auto.stdout).expect("UTF-8 stdout");
+    assert_eq!(auto.status.code(), Some(0), "{auto_stdout}");
+    assert!(auto_stdout.contains("close.verified"));
+
+    // Unknown verification_id fails closed.
+    let missing = fixture.invoke(
+        &[
+            "check",
+            "close",
+            "--task",
+            "task-e2e",
+            "--verification",
+            "verify-0000000000000000",
+        ],
+        "",
+    );
+    let missing_stdout = String::from_utf8(missing.stdout).expect("UTF-8 stdout");
+    assert_eq!(missing.status.code(), Some(20), "{missing_stdout}");
+    assert!(missing_stdout.contains("runtime.verification_not_found"));
+
+    // Second verify for the same task on another HEAD makes auto-resolve ambiguous.
+    let second_verify = json!({
+        "id": 2,
+        "method": "observe",
+        "params": {
+            "kind": "verify",
+            "detail": {
+                "command": "cargo test -p synthetic",
+                "task": "task-e2e",
+                "head_sha": "fedcba9876543210",
+                "result": "pass"
+            }
+        }
+    });
+    let _ = fixture.serve(&format!("{second_verify}\n"));
+    let ambig = fixture.invoke(&["check", "close", "--task", "task-e2e"], "");
+    let ambig_stdout = String::from_utf8(ambig.stdout).expect("UTF-8 stdout");
+    assert_eq!(ambig.status.code(), Some(20), "{ambig_stdout}");
+    assert!(ambig_stdout.contains("runtime.verification_ambiguous"));
+}
+
+#[test]
 fn cli_check_toolcall_allows() {
     check_verdict("toolcall", "{}", 0, "allow");
 }

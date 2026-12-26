@@ -204,6 +204,17 @@ pub fn verification_passed(result: &str) -> bool {
     )
 }
 
+/// Canonical opaque identifier for a stored verification evidence digest.
+///
+/// Built from the first 16 lowercase hex characters of the canonical 64-char
+/// sha256 digest so `verify` can emit a compact handle that `close` resolves
+/// back to the full `{ artifact, sha256 }` [`EvidenceRef`].
+pub fn verification_id_for_digest(digest: &str) -> String {
+    let lower = digest.to_ascii_lowercase();
+    let short = lower.get(..16).unwrap_or(&lower);
+    format!("verify-{short}")
+}
+
 /// Execution channel a gate profile targets. Strength is decided by the
 /// host adapter that runs the profile, not by the gate definition.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -346,6 +357,14 @@ pub struct Finding {
     /// Optional durable artifact backing this finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// Optional full evidence reference (`{ artifact, sha256 }`) produced
+    /// with this finding so downstream consumers do not need to reconstruct
+    /// the digest from a summary string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceRef>,
+    /// Optional opaque verification handle resolving to `evidence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_id: Option<String>,
     /// Structured repair steps, in the order a host should consider them.
     /// Empty when the finding is informational or has no mechanical fix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,6 +379,8 @@ impl Finding {
             code: None,
             message: message.into(),
             artifact: None,
+            evidence: None,
+            verification_id: None,
             repairs: Vec::new(),
         }
     }
@@ -380,6 +401,19 @@ impl Finding {
     /// Attach a code to an existing finding.
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());
+        self
+    }
+
+    /// Attach a full evidence reference (and mirror its artifact id).
+    pub fn with_evidence(mut self, evidence: EvidenceRef) -> Self {
+        self.artifact = Some(evidence.artifact.clone());
+        self.evidence = Some(evidence);
+        self
+    }
+
+    /// Attach an opaque verification identifier.
+    pub fn with_verification_id(mut self, verification_id: impl Into<String>) -> Self {
+        self.verification_id = Some(verification_id.into());
         self
     }
 
@@ -1010,8 +1044,8 @@ mod trace_tests {
 mod evidence_tests {
     use super::mem::MemArtifacts;
     use super::{
-        is_sha256_hex, sha256_hex, verification_passed, ArtifactSink, EvidenceCheck, EvidenceRef,
-        VerificationEvidence,
+        is_sha256_hex, sha256_hex, verification_id_for_digest, verification_passed, ArtifactSink,
+        EvidenceCheck, EvidenceRef, VerificationEvidence,
     };
 
     #[test]
@@ -1091,7 +1125,17 @@ mod evidence_tests {
             ts_ms: 1,
         };
         assert!(evidence.is_passing());
-        assert_eq!(evidence.digest(), sha256_hex(evidence.to_json().as_bytes()));
+        let digest = evidence.digest();
+        assert_eq!(digest, sha256_hex(evidence.to_json().as_bytes()));
+        assert!(verification_id_for_digest(&digest).starts_with("verify-"));
+        assert_eq!(
+            verification_id_for_digest(&digest).len(),
+            "verify-".len() + 16
+        );
+        assert_eq!(
+            verification_id_for_digest(&digest.to_uppercase()),
+            verification_id_for_digest(&digest)
+        );
         for passing in ["pass", "passed", "OK", " success ", "succeeded"] {
             assert!(verification_passed(passing), "{passing}");
         }

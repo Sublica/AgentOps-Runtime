@@ -56,7 +56,7 @@ impl Options {
                 "--data-dir" => &mut options.data_dir,
                 "--config" => &mut options.config,
                 "--gate" | "--trace" | "--limit" | "--kind" | "--title" | "--body" | "--tags"
-                | "--source" => {
+                | "--source" | "--task" | "--verification" | "--verification-id" => {
                     index += 2;
                     continue;
                 }
@@ -304,7 +304,7 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 fn usage() -> ! {
     eprintln!("aor [--data-dir <absolute-dir>] [--config <file>] <command> [args]");
     eprintln!(
-        "usage:\n  aor registry\n  aor observe <dispatch|compact|verify|close|toolcall> '<json>'\n  aor check <dispatch|compact|verify|close|toolcall> '<json>'\n        exit 0 allow, 10 warn, 20 refuse — the outbound-boundary entry\n  aor serve                         NDJSON sidecar: {{id, method, params}} per line — observe/check/sweep/records\n  aor sweep\n  aor update                        run auto_update tools enabled in config.json\n  aor verify-chain                  re-check the observation tamper-evidence chain\n  aor records [--gate G] [--trace ID] [--limit N]\n  aor memory list [--kind K] [--limit N]\n  aor memory add --kind K --title T --body B [--tags a,b] [--source S]\n  aor import sqlite <db> <table> <kind>\n  aor import vault <dir>\n  aor import inbox <file>"
+        "usage:\n  aor registry\n  aor observe <dispatch|compact|verify|close|tool-call> ['<json>']\n  aor check <dispatch|compact|verify|close|tool-call> ['<json>']\n  aor check close --task <id> [--verification <verification_id>]\n        exit 0 allow, 10 warn, 20 refuse — the outbound-boundary entry\n  aor serve                         NDJSON sidecar: {{id, method, params}} per line — observe/check/sweep/records\n  aor sweep\n  aor update                        run auto_update tools enabled in config.json\n  aor verify-chain                  re-check the observation tamper-evidence chain\n  aor records [--gate G] [--trace ID] [--limit N]\n  aor memory list [--kind K] [--limit N]\n  aor memory add --kind K --title T --body B [--tags a,b] [--source S]\n  aor import sqlite <db> <table> <kind>\n  aor import vault <dir>\n  aor import inbox <file>"
     );
     std::process::exit(2)
 }
@@ -315,9 +315,51 @@ fn event_kind(s: &str) -> Option<EventKind> {
         "compact" => Some(EventKind::Compact),
         "verify" => Some(EventKind::Verify),
         "close" => Some(EventKind::Close),
-        "toolcall" => Some(EventKind::ToolCall),
+        "tool-call" | "tool_call" | "toolcall" => Some(EventKind::ToolCall),
         _ => None,
     }
+}
+
+/// Parse an event detail JSON argument. Omitted detail stays `Value::Null`,
+/// while supplied-but-malformed JSON fails explicitly instead of silently
+/// becoming `null`.
+fn parse_event_detail(arg: Option<&str>) -> aor::Result<serde_json::Value> {
+    let Some(raw) = arg else {
+        return Ok(serde_json::Value::Null);
+    };
+    serde_json::from_str(raw).map_err(|e| aor::Error::msg(format!("invalid JSON detail: {e}")))
+}
+
+fn parse_cli_event_detail(kind: EventKind, args: &[String]) -> aor::Result<serde_json::Value> {
+    let tail = args.get(2..).unwrap_or(&[]);
+    if kind == EventKind::Close && tail.first().is_some_and(|a| a.starts_with("--")) {
+        let mut detail = serde_json::Map::new();
+        let mut i = 0;
+        while i < tail.len() {
+            match tail[i].as_str() {
+                "--task" => {
+                    let value = tail
+                        .get(i + 1)
+                        .ok_or_else(|| aor::Error::msg("missing value for --task"))?;
+                    detail.insert("todo_id".to_string(), serde_json::json!(value));
+                    i += 2;
+                }
+                "--verification" | "--verification-id" => {
+                    let flag = &tail[i];
+                    let value = tail
+                        .get(i + 1)
+                        .ok_or_else(|| aor::Error::msg(format!("missing value for {flag}")))?;
+                    detail.insert("verification_id".to_string(), serde_json::json!(value));
+                    i += 2;
+                }
+                other => {
+                    return Err(aor::Error::msg(format!("unknown close option: {other}")));
+                }
+            }
+        }
+        return Ok(serde_json::Value::Object(detail));
+    }
+    parse_event_detail(args.get(2).map(String::as_str))
 }
 
 fn main() {
@@ -355,12 +397,11 @@ fn run() -> aor::Result<()> {
             }
         }
         Some("observe") => {
-            let kind = args.get(1).and_then(|s| event_kind(s));
-            let detail = args
-                .get(2)
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(serde_json::Value::Null);
-            let kind = kind.ok_or_else(|| aor::Error::msg("unknown event kind"))?;
+            let kind = args
+                .get(1)
+                .and_then(|s| event_kind(s))
+                .ok_or_else(|| aor::Error::msg("unknown event kind"))?;
+            let detail = parse_cli_event_detail(kind, &args)?;
             let rt = open_runtime()?;
             let findings = rt.dispatch(&Event::new(kind, detail))?;
             let out = render_findings(&findings);
@@ -369,12 +410,11 @@ fn run() -> aor::Result<()> {
             }
         }
         Some("check") => {
-            let kind = args.get(1).and_then(|s| event_kind(s));
-            let detail = args
-                .get(2)
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(serde_json::Value::Null);
-            let kind = kind.ok_or_else(|| aor::Error::msg("unknown event kind"))?;
+            let kind = args
+                .get(1)
+                .and_then(|s| event_kind(s))
+                .ok_or_else(|| aor::Error::msg("unknown event kind"))?;
+            let detail = parse_cli_event_detail(kind, &args)?;
             let rt = open_runtime()?;
             let findings = rt.dispatch(&Event::new(kind, detail))?;
             let out = render_findings(&findings);
@@ -498,4 +538,72 @@ fn run() -> aor::Result<()> {
         _ => usage(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_kind_accepts_all_tool_call_spellings() {
+        for spelling in ["tool-call", "tool_call", "toolcall"] {
+            assert_eq!(
+                event_kind(spelling),
+                Some(EventKind::ToolCall),
+                "{spelling}"
+            );
+        }
+        assert_eq!(event_kind("dispatch"), Some(EventKind::Dispatch));
+        assert_eq!(event_kind("compact"), Some(EventKind::Compact));
+        assert_eq!(event_kind("verify"), Some(EventKind::Verify));
+        assert_eq!(event_kind("close"), Some(EventKind::Close));
+        assert_eq!(event_kind("unknown"), None);
+    }
+
+    #[test]
+    fn parse_event_detail_rejects_malformed_json_and_preserves_omitted() {
+        assert_eq!(parse_event_detail(None).unwrap(), serde_json::Value::Null);
+        assert_eq!(
+            parse_event_detail(Some(r#"{"tool":"read"}"#)).unwrap(),
+            serde_json::json!({"tool": "read"})
+        );
+        for bad in ["", "{", r#"{"tool":"read",}"#, "not-json"] {
+            let err = parse_event_detail(Some(bad)).expect_err("malformed JSON must fail");
+            assert!(
+                err.to_string().contains("invalid JSON detail"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cli_event_detail_supports_close_flags_and_positional_json() {
+        let with_id = vec![
+            "check".into(),
+            "close".into(),
+            "--task".into(),
+            "task-1".into(),
+            "--verification".into(),
+            "verify-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            parse_cli_event_detail(EventKind::Close, &with_id).unwrap(),
+            serde_json::json!({
+                "todo_id": "task-1",
+                "verification_id": "verify-0123456789abcdef",
+            })
+        );
+        let auto = vec![
+            "check".into(),
+            "close".into(),
+            "--task".into(),
+            "task-1".into(),
+        ];
+        assert_eq!(
+            parse_cli_event_detail(EventKind::Close, &auto).unwrap(),
+            serde_json::json!({ "todo_id": "task-1" })
+        );
+        let bad = vec!["check".into(), "close".into(), r#"{"todo_id":"t",}"#.into()];
+        assert!(parse_cli_event_detail(EventKind::Close, &bad).is_err());
+    }
 }

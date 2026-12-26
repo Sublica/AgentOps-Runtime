@@ -51,8 +51,8 @@
 //! while a false `Full` would nag on every targeted check.
 
 use aor::{
-    Enforcement, Event, EventKind, Finding, Gate, GateContext, GateDescriptor, Profile,
-    ProfileState, Record, Result, Severity,
+    verification_id_for_digest, Enforcement, Event, EventKind, EvidenceRef, Finding, Gate,
+    GateContext, GateDescriptor, Profile, ProfileState, Record, Result, Severity,
 };
 
 /// Stable machine-readable codes carried by verify findings. A `High`
@@ -408,25 +408,31 @@ impl Gate for VerifyGate {
                         ),
                         evidence.to_json().as_bytes(),
                     )?;
+                    let verification_id = verification_id_for_digest(&digest);
+                    let evidence_ref = EvidenceRef::new(artifact.clone(), Some(digest.clone()));
+                    let ref_bytes = serde_json::to_vec(&evidence_ref)
+                        .map_err(|e| aor::Error::msg(e.to_string()))?;
+                    ctx.artifacts()
+                        .write(&format!("verify/ids/{verification_id}.json"), &ref_bytes)?;
                     let sha8 = head_sha.get(..8).unwrap_or(head_sha);
-                    let digest8 = digest.get(..16).unwrap_or(&digest);
                     ctx.emit(Record {
                         id: 0,
                         ts_ms: event.ts_ms,
                         gate: DESCRIPTOR.name.to_string(),
                         channel: None,
                         severity: Severity::Info,
-                        summary: format!("evidence bound to HEAD {sha8} sha256 {digest8}"),
+                        summary: format!("evidence bound to HEAD {sha8} sha256 {digest}"),
                         artifact: Some(artifact.clone()),
                         trace_id: None,
                     });
-                    let mut finding = Finding::coded(
+                    let finding = Finding::coded(
                         DESCRIPTOR.name,
                         Severity::Info,
                         codes::EVIDENCE_BOUND,
                         format!("verification evidence bound to HEAD {sha8}"),
-                    );
-                    finding.artifact = Some(artifact);
+                    )
+                    .with_evidence(evidence_ref)
+                    .with_verification_id(verification_id);
                     findings.push(finding);
                 }
             }
@@ -730,7 +736,26 @@ mod tests {
         assert_eq!(parsed.result, "pass");
         assert_eq!(parsed.ts_ms, 42);
         // The digest a close request declares covers exactly these bytes.
-        assert_eq!(aor::sha256_hex(&bytes), parsed.digest());
+        let expected_digest = parsed.digest();
+        assert_eq!(aor::sha256_hex(&bytes), expected_digest);
+        // Record summary retains the full digest for unambiguous resolution.
+        assert!(rec.summary.contains(&expected_digest));
+        // Finding carries the full EvidenceRef and opaque verification_id.
+        let bound = f
+            .iter()
+            .find(|f| f.code.as_deref() == Some(codes::EVIDENCE_BOUND))
+            .expect("evidence bound finding");
+        let expected_id = verification_id_for_digest(&expected_digest);
+        assert_eq!(bound.artifact.as_deref(), Some(id.as_str()));
+        assert_eq!(bound.verification_id.as_deref(), Some(expected_id.as_str()));
+        let expected_ref = EvidenceRef::new(id.clone(), Some(expected_digest.clone()));
+        assert_eq!(bound.evidence.as_ref(), Some(&expected_ref));
+        let ref_bytes = ctx
+            .artifacts
+            .read(&format!("verify/ids/{expected_id}.json"))
+            .expect("persisted verification_id ref");
+        let stored_ref: EvidenceRef = serde_json::from_slice(&ref_bytes).unwrap();
+        assert_eq!(stored_ref, expected_ref);
     }
 
     #[test]

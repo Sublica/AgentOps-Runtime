@@ -5,9 +5,37 @@
 //! stays inside each `aor-<gate>` crate; host adapters stay outside.
 
 use aor::{
-    ArtifactSink, Event, EventKind, Finding, Gate, GateContext, GateDescriptor, Record, Result,
-    Severity, Store,
+    verification_id_for_digest, ArtifactSink, Event, EventKind, EvidenceRef, Finding, Gate,
+    GateContext, GateDescriptor, Record, Result, Severity, Store, VerificationEvidence,
 };
+use std::collections::BTreeSet;
+
+/// Stable machine-readable codes emitted by the runtime adapter when
+/// resolving verification references for close events.
+pub mod codes {
+    pub const VERIFICATION_NOT_FOUND: &str = "runtime.verification_not_found";
+    pub const VERIFICATION_AMBIGUOUS: &str = "runtime.verification_ambiguous";
+    pub const VERIFICATION_CONFLICT: &str = "runtime.verification_conflict";
+}
+
+/// Keys that indicate a close event carries an explicit canonical evidence
+/// reference (matching `aor-close`'s documented input vocabulary).
+const EXPLICIT_CLOSE_EVIDENCE_KEYS: &[&str] = &[
+    "evidence",
+    "verification",
+    "verify_artifact",
+    "evidence_artifact",
+    "evidence_ref",
+    "verify_sha256",
+    "evidence_sha256",
+    "evidence_digest",
+];
+
+enum CloseResolution {
+    PassThrough,
+    Resolved(EvidenceRef),
+    Refuse(Finding),
+}
 
 /// Every registered gate, in stable order.
 pub fn gates() -> Vec<Box<dyn Gate>> {
@@ -91,14 +119,37 @@ impl Runtime {
         self.store
             .append_observation(&kind, &event.detail, event.ts_ms)?;
         let trace_id = aor::trace_id_from_detail(&event.detail);
+        let mut effective_event;
         let mut findings = Vec::new();
+        let dispatch_event = if event.kind == EventKind::Close {
+            match self.resolve_close_evidence(&event.detail)? {
+                CloseResolution::PassThrough => event,
+                CloseResolution::Resolved(evidence) => {
+                    effective_event = event.clone();
+                    if let Some(obj) = effective_event.detail.as_object_mut() {
+                        obj.insert(
+                            "evidence".to_string(),
+                            serde_json::to_value(&evidence)
+                                .map_err(|e| aor::Error::msg(e.to_string()))?,
+                        );
+                    }
+                    &effective_event
+                }
+                CloseResolution::Refuse(finding) => {
+                    findings.push(finding);
+                    event
+                }
+            }
+        } else {
+            event
+        };
         for gate in &self.gates {
             let mut ctx = Ctx {
                 store: &*self.store,
                 artifacts: &*self.artifacts,
                 emitted: Vec::new(),
             };
-            match gate.observe(event, &mut ctx) {
+            match gate.observe(dispatch_event, &mut ctx) {
                 Ok(found) => findings.extend(found),
                 Err(e) => findings.push(self.gate_failure("observe", &**gate, &e)),
             }
@@ -110,6 +161,195 @@ impl Runtime {
             }
         }
         Ok(findings)
+    }
+
+    /// Resolve a close event's `verification_id` (or auto-resolve the latest
+    /// unambiguous stored verification record for `todo_id`) into a canonical
+    /// [`EvidenceRef`] before forwarding to `aor-close`. Explicit canonical
+    /// evidence fields are preserved verbatim and never overridden.
+    fn resolve_close_evidence(&self, detail: &serde_json::Value) -> Result<CloseResolution> {
+        let explicit_id = detail
+            .get("verification_id")
+            .or_else(|| detail.get("verificationId"))
+            .filter(|v| !v.is_null());
+        let has_explicit_evidence = EXPLICIT_CLOSE_EVIDENCE_KEYS
+            .iter()
+            .any(|key| detail.get(*key).is_some_and(|v| !v.is_null()));
+
+        if let Some(raw_id) = explicit_id {
+            let Some(id) = raw_id.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(CloseResolution::Refuse(Finding::coded(
+                    "runtime",
+                    Severity::High,
+                    codes::VERIFICATION_NOT_FOUND,
+                    "close verification_id must be a non-empty string",
+                )));
+            };
+            let resolved = match self.resolve_verification_id(id)? {
+                CloseResolution::Resolved(evidence) => evidence,
+                other => return Ok(other),
+            };
+            if has_explicit_evidence {
+                if let Some(explicit) = explicit_evidence_ref(detail) {
+                    let sha_matches = explicit
+                        .sha256
+                        .as_deref()
+                        .zip(resolved.sha256.as_deref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                    if explicit.artifact != resolved.artifact || !sha_matches {
+                        return Ok(CloseResolution::Refuse(Finding::coded(
+                            "runtime",
+                            Severity::High,
+                            codes::VERIFICATION_CONFLICT,
+                            format!("verification_id {id} conflicts with explicit close evidence"),
+                        )));
+                    }
+                }
+                return Ok(CloseResolution::PassThrough);
+            }
+            return Ok(CloseResolution::Resolved(resolved));
+        }
+
+        if has_explicit_evidence {
+            return Ok(CloseResolution::PassThrough);
+        }
+
+        let Some(todo_id) = detail
+            .get("todo_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(CloseResolution::PassThrough);
+        };
+        let head_filter = detail
+            .get("head_sha")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+
+        // Deduplicate by artifact path keeping the newest record so a re-run
+        // for the same (task, head_sha) resolves cleanly to its latest record,
+        // while distinct HEADs for the same task fail closed as ambiguous.
+        let mut seen_artifacts = BTreeSet::new();
+        let mut candidates: Vec<(EvidenceRef, VerificationEvidence)> = Vec::new();
+        for record in self.store.records(Some("verify"), usize::MAX)? {
+            let Some(artifact) = record.artifact.as_deref() else {
+                continue;
+            };
+            let Some(digest) = parse_verify_digest_from_summary(&record.summary) else {
+                continue;
+            };
+            if !seen_artifacts.insert(artifact.to_string()) {
+                continue;
+            }
+            let Ok(bytes) = self.artifacts.read(artifact) else {
+                continue;
+            };
+            let Ok(evidence) = serde_json::from_slice::<VerificationEvidence>(&bytes) else {
+                continue;
+            };
+            if evidence.task != todo_id {
+                continue;
+            }
+            if let Some(head) = head_filter {
+                if !evidence.head_sha.eq_ignore_ascii_case(head) {
+                    continue;
+                }
+            }
+            candidates.push((
+                EvidenceRef::new(artifact.to_string(), Some(digest.to_string())),
+                evidence,
+            ));
+        }
+
+        match candidates.len() {
+            0 => Ok(CloseResolution::PassThrough),
+            1 => Ok(CloseResolution::Resolved(candidates.remove(0).0)),
+            _ => {
+                let ids: Vec<String> = candidates
+                    .iter()
+                    .filter_map(|(r, e)| {
+                        r.sha256.as_deref().map(|d| {
+                            format!("{} (head {})", verification_id_for_digest(d), e.head_sha)
+                        })
+                    })
+                    .collect();
+                Ok(CloseResolution::Refuse(Finding::coded(
+                    "runtime",
+                    Severity::High,
+                    codes::VERIFICATION_AMBIGUOUS,
+                    format!(
+                        "multiple verification candidates match todo_id {todo_id}; specify verification_id or head_sha: {}",
+                        ids.join(", ")
+                    ),
+                )))
+            }
+        }
+    }
+
+    fn resolve_verification_id(&self, id: &str) -> Result<CloseResolution> {
+        if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+            return Ok(CloseResolution::Refuse(Finding::coded(
+                "runtime",
+                Severity::High,
+                codes::VERIFICATION_NOT_FOUND,
+                format!("invalid verification_id: {id}"),
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        let mut matches = Vec::new();
+        for record in self.store.records(Some("verify"), usize::MAX)? {
+            let Some(artifact) = record.artifact.as_deref() else {
+                continue;
+            };
+            let Some(digest) = parse_verify_digest_from_summary(&record.summary) else {
+                continue;
+            };
+            let short_id = verification_id_for_digest(digest);
+            let full_id = format!("verify-{}", digest.to_ascii_lowercase());
+            if id == short_id
+                || id.eq_ignore_ascii_case(&full_id)
+                || id.eq_ignore_ascii_case(digest)
+            {
+                let key = (artifact.to_string(), digest.to_ascii_lowercase());
+                if seen.insert(key) {
+                    matches.push(EvidenceRef::new(
+                        artifact.to_string(),
+                        Some(digest.to_string()),
+                    ));
+                }
+            }
+        }
+        match matches.len() {
+            1 => return Ok(CloseResolution::Resolved(matches.remove(0))),
+            n if n > 1 => {
+                return Ok(CloseResolution::Refuse(Finding::coded(
+                    "runtime",
+                    Severity::High,
+                    codes::VERIFICATION_AMBIGUOUS,
+                    format!("verification_id {id} matches {n} distinct records"),
+                )));
+            }
+            _ => {}
+        }
+        // Fallback: consult the persisted `verify/ids/<id>.json` handle directly
+        // in case the store ledger does not carry the record.
+        if let Ok(bytes) = self.artifacts.read(&format!("verify/ids/{id}.json")) {
+            if let Ok(reference) = serde_json::from_slice::<EvidenceRef>(&bytes) {
+                if !reference.artifact.trim().is_empty()
+                    && reference.sha256.as_deref().is_some_and(aor::is_sha256_hex)
+                {
+                    return Ok(CloseResolution::Resolved(reference));
+                }
+            }
+        }
+        Ok(CloseResolution::Refuse(Finding::coded(
+            "runtime",
+            Severity::High,
+            codes::VERIFICATION_NOT_FOUND,
+            format!("verification_id not found: {id}"),
+        )))
     }
 
     /// Periodic sweep across every gate (stale harvest, reconciliation).
@@ -164,6 +404,37 @@ impl Runtime {
     }
 }
 
+/// Parse a canonical 64-character hex sha256 from a verify record summary.
+fn parse_verify_digest_from_summary(summary: &str) -> Option<&str> {
+    let (_, rest) = summary.rsplit_once(" sha256 ")?;
+    let candidate = rest.split_whitespace().next()?;
+    aor::is_sha256_hex(candidate).then_some(candidate)
+}
+
+/// Extract an explicit canonical evidence reference from a close detail object
+/// using the same key precedence as `aor-close`.
+fn explicit_evidence_ref(detail: &serde_json::Value) -> Option<EvidenceRef> {
+    for key in ["evidence", "verification"] {
+        if let Some(value) = detail.get(key).filter(|v| !v.is_null()) {
+            return EvidenceRef::from_value(value);
+        }
+    }
+    let artifact = detail
+        .get("verify_artifact")
+        .or_else(|| detail.get("evidence_artifact"))
+        .or_else(|| detail.get("evidence_ref"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|artifact| !artifact.is_empty())?;
+    let sha256 = detail
+        .get("verify_sha256")
+        .or_else(|| detail.get("evidence_sha256"))
+        .or_else(|| detail.get("evidence_digest"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Some(EvidenceRef::new(artifact, sha256))
+}
+
 /// Render findings for CLI/projection consumers.
 pub fn render_findings(findings: &[Finding]) -> String {
     findings
@@ -174,8 +445,13 @@ pub fn render_findings(findings: &[Finding]) -> String {
                 .as_deref()
                 .map(|code| format!(" [{code}]"))
                 .unwrap_or_default();
+            let verification = f
+                .verification_id
+                .as_deref()
+                .map(|id| format!(" (verification_id={id})"))
+                .unwrap_or_default();
             format!(
-                "[{}] ({}){} {}",
+                "[{}] ({}){} {}{}",
                 f.gate,
                 match f.severity {
                     Severity::Info => "info",
@@ -183,7 +459,8 @@ pub fn render_findings(findings: &[Finding]) -> String {
                     Severity::High => "HIGH",
                 },
                 code,
-                f.message
+                f.message,
+                verification
             )
         })
         .collect::<Vec<_>>()
@@ -405,5 +682,282 @@ mod tests {
             Some(aor_close::codes::VERIFICATION_MISSING)
         );
         assert!(aor::Verdict::of(&findings).refused());
+    }
+
+    #[test]
+    fn verify_to_close_round_trip_with_explicit_and_auto_resolved_verification_id() {
+        let (rt, _store) = rt();
+        let verified = rt
+            .dispatch(&Event::new(
+                EventKind::Verify,
+                serde_json::json!({
+                    "command": "cargo test -p aor-verify",
+                    "task": "task-rt",
+                    "head_sha": "0123456789abcdef",
+                    "result": "pass",
+                }),
+            ))
+            .expect("verify dispatch");
+        let bound = verified
+            .iter()
+            .find(|f| f.code.as_deref() == Some(aor_verify::codes::EVIDENCE_BOUND))
+            .expect("evidence bound finding");
+        let verification_id = bound
+            .verification_id
+            .clone()
+            .expect("verification_id on verify finding");
+        let evidence_ref = bound
+            .evidence
+            .clone()
+            .expect("full EvidenceRef on verify finding");
+        assert!(evidence_ref
+            .sha256
+            .as_deref()
+            .is_some_and(aor::is_sha256_hex));
+
+        // Explicit verification_id resolves and passes close.
+        let explicit_close = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-rt",
+                    "verification_id": verification_id,
+                }),
+            ))
+            .expect("explicit close");
+        assert!(
+            explicit_close
+                .iter()
+                .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)),
+            "explicit close findings: {explicit_close:?}"
+        );
+        assert!(!aor::Verdict::of(&explicit_close).refused());
+
+        // Auto-resolved unambiguous latest verification_id also passes close.
+        let auto_close = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({ "todo_id": "task-rt" }),
+            ))
+            .expect("auto close");
+        assert!(
+            auto_close
+                .iter()
+                .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)),
+            "auto close findings: {auto_close:?}"
+        );
+        assert!(!aor::Verdict::of(&auto_close).refused());
+
+        // Canonical explicit evidence remains 100% compatible.
+        let canonical_close = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-rt",
+                    "evidence": evidence_ref,
+                }),
+            ))
+            .expect("canonical close");
+        assert!(canonical_close
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)));
+        assert!(!aor::Verdict::of(&canonical_close).refused());
+    }
+
+    #[test]
+    fn close_refuses_ambiguous_missing_and_conflicting_verification_id() {
+        let (rt, _store) = rt();
+        let v1 = rt
+            .dispatch(&Event::new(
+                EventKind::Verify,
+                serde_json::json!({
+                    "command": "cargo test",
+                    "task": "task-ambig",
+                    "head_sha": "1111111111111111",
+                    "result": "pass",
+                }),
+            ))
+            .unwrap();
+        let v1_bound = v1
+            .iter()
+            .find(|f| f.code.as_deref() == Some(aor_verify::codes::EVIDENCE_BOUND))
+            .unwrap();
+        let v1_id = v1_bound.verification_id.clone().unwrap();
+        let v1_ref = v1_bound.evidence.clone().unwrap();
+
+        let v2 = rt
+            .dispatch(&Event::new(
+                EventKind::Verify,
+                serde_json::json!({
+                    "command": "cargo test",
+                    "task": "task-ambig",
+                    "head_sha": "2222222222222222",
+                    "result": "pass",
+                }),
+            ))
+            .unwrap();
+        let v2_id = v2
+            .iter()
+            .find(|f| f.code.as_deref() == Some(aor_verify::codes::EVIDENCE_BOUND))
+            .unwrap()
+            .verification_id
+            .clone()
+            .unwrap();
+
+        // Ambiguous: two different HEADs for the same task with no head_sha/id.
+        let ambig = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({ "todo_id": "task-ambig" }),
+            ))
+            .unwrap();
+        assert!(aor::Verdict::of(&ambig).refused());
+        assert!(
+            ambig
+                .iter()
+                .any(|f| f.code.as_deref() == Some(codes::VERIFICATION_AMBIGUOUS)),
+            "ambig findings: {ambig:?}"
+        );
+
+        // Disambiguated by head_sha succeeds.
+        let by_head = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-ambig",
+                    "head_sha": "1111111111111111",
+                }),
+            ))
+            .unwrap();
+        assert!(!aor::Verdict::of(&by_head).refused());
+        assert!(by_head
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)));
+
+        // Disambiguated by explicit verification_id succeeds.
+        let by_id = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-ambig",
+                    "verification_id": v2_id,
+                }),
+            ))
+            .unwrap();
+        assert!(!aor::Verdict::of(&by_id).refused());
+        assert!(by_id
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)));
+
+        // Unknown verification_id fails closed.
+        let missing = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-ambig",
+                    "verification_id": "verify-0000000000000000",
+                }),
+            ))
+            .unwrap();
+        assert!(aor::Verdict::of(&missing).refused());
+        assert!(missing
+            .iter()
+            .any(|f| f.code.as_deref() == Some(codes::VERIFICATION_NOT_FOUND)));
+
+        // Conflicting verification_id + explicit evidence fails closed.
+        let conflict = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-ambig",
+                    "verification_id": v2_id,
+                    "evidence": v1_ref,
+                }),
+            ))
+            .unwrap();
+        assert!(aor::Verdict::of(&conflict).refused());
+        assert!(conflict
+            .iter()
+            .any(|f| f.code.as_deref() == Some(codes::VERIFICATION_CONFLICT)));
+
+        // Matching verification_id + explicit evidence succeeds.
+        let matching = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-ambig",
+                    "verification_id": v1_id,
+                    "evidence": v1_ref,
+                }),
+            ))
+            .unwrap();
+        assert!(!aor::Verdict::of(&matching).refused());
+        assert!(matching
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)));
+    }
+
+    #[test]
+    fn close_auto_resolve_never_fabricates_passing_evidence() {
+        let (rt, _store) = rt();
+        rt.dispatch(&Event::new(
+            EventKind::Verify,
+            serde_json::json!({
+                "command": "cargo test",
+                "task": "task-fail",
+                "head_sha": "3333333333333333",
+                "result": "fail",
+            }),
+        ))
+        .unwrap();
+        let closed = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({ "todo_id": "task-fail" }),
+            ))
+            .unwrap();
+        assert!(aor::Verdict::of(&closed).refused());
+        assert!(
+            closed
+                .iter()
+                .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFICATION_NOT_PASSING)),
+            "expected not_passing refusal: {closed:?}"
+        );
+    }
+
+    #[test]
+    fn close_preserves_digest_missing_for_bare_explicit_artifact() {
+        let (rt, _store) = rt();
+        let verified = rt
+            .dispatch(&Event::new(
+                EventKind::Verify,
+                serde_json::json!({
+                    "command": "cargo test",
+                    "task": "task-bare",
+                    "head_sha": "4444444444444444",
+                    "result": "pass",
+                }),
+            ))
+            .unwrap();
+        let artifact = verified
+            .iter()
+            .find(|f| f.code.as_deref() == Some(aor_verify::codes::EVIDENCE_BOUND))
+            .unwrap()
+            .artifact
+            .clone()
+            .unwrap();
+        let closed = rt
+            .dispatch(&Event::new(
+                EventKind::Close,
+                serde_json::json!({
+                    "todo_id": "task-bare",
+                    "verify_artifact": artifact,
+                }),
+            ))
+            .unwrap();
+        assert!(aor::Verdict::of(&closed).refused());
+        assert!(closed
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::DIGEST_MISSING)));
     }
 }
