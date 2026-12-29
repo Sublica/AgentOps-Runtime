@@ -124,12 +124,12 @@ impl EvidenceRef {
         }
     }
 
-    /// Check the reference against the sink. A read failure is reported as
+    /// Check the reference against the sink. A confirmed absence is reported as
     /// `ArtifactMissing`; the caller turns the result into a coded finding.
     pub fn check(&self, artifacts: &dyn ArtifactSink) -> Result<EvidenceCheck> {
-        let bytes = match artifacts.read(&self.artifact) {
-            Ok(bytes) => bytes,
-            Err(_) => return Ok(EvidenceCheck::ArtifactMissing),
+        let bytes = match artifacts.read_optional(&self.artifact)? {
+            Some(bytes) => bytes,
+            None => return Ok(EvidenceCheck::ArtifactMissing),
         };
         let Some(declared) = self.sha256.as_deref() else {
             return Ok(EvidenceCheck::DigestMissing);
@@ -566,6 +566,11 @@ pub trait Store: Send + Sync {
 pub trait ArtifactSink: Send + Sync {
     fn write(&self, name: &str, bytes: &[u8]) -> Result<String>;
     fn read(&self, artifact: &str) -> Result<Vec<u8>>;
+    /// Return None only for a confirmed absence. Older sinks without a
+    /// distinct absence signal propagate their read errors conservatively.
+    fn read_optional(&self, artifact: &str) -> Result<Option<Vec<u8>>> {
+        self.read(artifact).map(Some)
+    }
 }
 
 /// Collect-to-threshold primitive: hits accumulate in `Store` counters;
@@ -778,10 +783,15 @@ pub mod mem {
         }
 
         fn read(&self, artifact: &str) -> Result<Vec<u8>> {
-            let m = self.inner.lock().map_err(|e| Error::msg(e.to_string()))?;
-            m.get(artifact)
-                .cloned()
+            self.read_optional(artifact)?
                 .ok_or_else(|| Error::msg(format!("artifact not found: {artifact}")))
+        }
+        fn read_optional(&self, artifact: &str) -> Result<Option<Vec<u8>>> {
+            let m = self
+                .inner
+                .lock()
+                .map_err(|_| Error::msg("artifact storage unavailable"))?;
+            Ok(m.get(artifact).cloned())
         }
     }
 
@@ -882,6 +892,14 @@ pub mod fs {
             let (path, _) = self.contained(artifact)?;
             std::fs::read(path).map_err(|e| Error::msg(e.to_string()))
         }
+        fn read_optional(&self, artifact: &str) -> Result<Option<Vec<u8>>> {
+            let (path, _) = self.contained(artifact)?;
+            match std::fs::read(path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(Error::msg("artifact_read_failed")),
+            }
+        }
     }
 }
 
@@ -901,7 +919,9 @@ mod tests {
         let id = sink.write("memo/ok.json", b"{}").unwrap();
         assert_eq!(id, "memo/ok.json");
         assert_eq!(sink.read(&id).unwrap(), b"{}");
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(sink.read_optional("memo/missing").unwrap(), None);
+        assert!(sink.read_optional("memo").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

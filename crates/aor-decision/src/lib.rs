@@ -109,9 +109,9 @@ impl Gate for DecisionGate {
 
         if let Some(memo_id) = detail.get("memo_id").and_then(|v| v.as_str()) {
             let name = format!("memo/{memo_id}.json");
-            let bytes = match ctx.artifacts().read(&name) {
-                Ok(bytes) => bytes,
-                Err(_) => {
+            let bytes = match ctx.artifacts().read_optional(&name)? {
+                Some(bytes) => bytes,
+                None => {
                     return Ok(vec![Finding::new(
                         "decision",
                         Severity::Warn,
@@ -210,6 +210,16 @@ mod tests {
         assert!(ctx.emitted.is_empty());
     }
 
+    #[test]
+    fn unreadable_memo_is_a_gate_error() {
+        let mut ctx = TestContext::new(
+            aor::mem::MemStore::new(),
+            aor::fs::FsArtifacts::new(std::env::current_exe().unwrap()),
+        );
+        let event = Event::new(EventKind::Dispatch, json!({"memo_id":"case"}));
+        assert!(DecisionGate.observe(&event, &mut ctx).is_err());
+        assert!(ctx.emitted.is_empty());
+    }
     #[test]
     fn missing_artifact_warns() {
         let mut ctx = ctx();

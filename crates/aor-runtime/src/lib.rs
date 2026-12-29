@@ -377,16 +377,22 @@ impl Runtime {
 
     /// Attribute a gate's failure durably — an observation row for
     /// forensics plus a finding so the host's verdict sees the hole.
-    fn gate_failure(&self, stage: &str, gate: &dyn Gate, e: &aor::Error) -> Finding {
+    fn gate_failure(&self, stage: &str, gate: &dyn Gate, _error: &aor::Error) -> Finding {
         let name = gate.descriptor().name;
-        let detail = serde_json::json!({"gate": name, "stage": stage, "error": e.to_string()});
-        let _ = self
+        let detail = serde_json::json!({"gate":name,"stage":stage,"error":"gate_failed"});
+        let code = if self
             .store
-            .append_observation("gate-error", &detail, aor::now_ms());
+            .append_observation("gate-error", &detail, aor::now_ms())
+            .is_err()
+        {
+            "gate_failure_record_unavailable"
+        } else {
+            "gate_failed"
+        };
         Finding::new(
             "runtime",
             Severity::High,
-            format!("gate {name} {stage} failed: {e}"),
+            format!("gate {name} {stage} failed ({code})"),
         )
     }
 
@@ -476,14 +482,14 @@ mod tests {
     fn rt() -> (Runtime, std::sync::Arc<MemStore>) {
         let store = std::sync::Arc::new(MemStore::new());
         let rt = Runtime::new(
-            Box::new(ArcStore(store.clone())),
+            Box::new(ArcStore(store.clone(), false)),
             Box::new(MemArtifacts::new()),
         );
         (rt, store)
     }
 
     /// MemStore behind Arc so tests can inspect what the runtime wrote.
-    struct ArcStore(std::sync::Arc<MemStore>);
+    struct ArcStore(std::sync::Arc<MemStore>, bool);
     impl Store for ArcStore {
         fn append_record(&self, r: &Record) -> Result<i64> {
             self.0.append_record(r)
@@ -500,6 +506,9 @@ mod tests {
             detail: &serde_json::Value,
             ts_ms: u64,
         ) -> Result<i64> {
+            if self.1 && kind == "gate-error" {
+                return Err(aor::Error::msg("private write failure"));
+            }
             self.0.append_observation(kind, detail, ts_ms)
         }
         fn counter_hit(&self, key: &str, ts_ms: u64) -> Result<()> {
@@ -579,10 +588,30 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_write_failure_is_visible_without_leaking_details() {
+        let store = std::sync::Arc::new(MemStore::new());
+        let rt = Runtime::with_gates(
+            Box::new(ArcStore(store, true)),
+            Box::new(MemArtifacts::new()),
+            vec![Box::new(BrokenGate), Box::new(BrokenGate)],
+        );
+        let findings = rt
+            .dispatch(&Event::new(
+                EventKind::ToolCall,
+                serde_json::json!({"tool":"x"}),
+            ))
+            .unwrap();
+        assert_eq!(findings.len(), 2);
+        for finding in findings {
+            assert!(finding.message.contains("gate_failure_record_unavailable"));
+            assert!(!finding.message.contains("private") && !finding.message.contains("boom"));
+        }
+    }
+    #[test]
     fn a_failing_gate_is_isolated_and_reported() {
         let store = std::sync::Arc::new(MemStore::new());
         let rt = Runtime::with_gates(
-            Box::new(ArcStore(store.clone())),
+            Box::new(ArcStore(store.clone(), false)),
             Box::new(MemArtifacts::new()),
             vec![Box::new(BrokenGate), Box::new(aor_wait::WaitGate)],
         );
@@ -638,7 +667,7 @@ mod tests {
 
         let store = std::sync::Arc::new(MemStore::new());
         let rt = Runtime::with_gates(
-            Box::new(ArcStore(store.clone())),
+            Box::new(ArcStore(store.clone(), false)),
             Box::new(MemArtifacts::new()),
             vec![Box::new(EmitGate)],
         );

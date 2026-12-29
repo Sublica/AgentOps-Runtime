@@ -22,3 +22,17 @@ sha2 = "0.10"
 [workspace]
 members = ["crates/*"]
 resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+let_underscore_must_use = "deny"
+panic_in_result_fn = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[lints]
+workspace = true

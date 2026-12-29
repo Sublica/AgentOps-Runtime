@@ -164,7 +164,13 @@ impl SqliteStore {
             chaining = true;
             report.checked += 1;
             if *prev != expected_prev
-                || *hash != chain_hash(prev, row.ts_ms as u64, &row.kind, &row.detail)
+                || *hash
+                    != chain_hash(
+                        prev,
+                        u64::try_from(row.ts_ms).map_err(err)?,
+                        &row.kind,
+                        &row.detail,
+                    )
             {
                 report.broken_at = Some(row.id);
                 break;
@@ -228,12 +234,12 @@ fn migrate(conn: &mut Connection) -> aor::Result<()> {
                 |row| row.get(0),
             )
             .map_err(err)?;
-        if recorded > MIGRATIONS.len() as i64 {
+        if recorded > i64::try_from(MIGRATIONS.len()).map_err(err)? {
             return Err(Error::msg(format!(
                 "unsupported registered migration {recorded}"
             )));
         }
-        if recorded >= next as i64 {
+        if recorded >= i64::try_from(next).map_err(err)? {
             // Older writers committed the ledger before stamping user_version.
             let registered: bool = tx
                 .query_row(
@@ -249,7 +255,7 @@ fn migrate(conn: &mut Connection) -> aor::Result<()> {
             tx.execute_batch(step.sql).map_err(err)?;
             tx.execute(
                 "INSERT INTO schema_migrations(version, applied_ms) VALUES (?1, ?2)",
-                params![next, aor::now_ms() as i64],
+                params![next, i64::try_from(aor::now_ms()).map_err(err)?],
             )
             .map_err(err)?;
         }
@@ -286,6 +292,15 @@ fn channel_from(s: String) -> aor::Result<Enforcement> {
     serde_json::from_value(serde_json::Value::String(s)).map_err(err)
 }
 
+// The runtime uses usize::MAX for complete evidence scans and filtered traces.
+fn query_limit(limit: usize) -> aor::Result<i64> {
+    if limit == usize::MAX {
+        Ok(i64::MAX)
+    } else {
+        i64::try_from(limit).map_err(err)
+    }
+}
+
 impl Store for SqliteStore {
     fn append_record(&self, r: &Record) -> aor::Result<i64> {
         let conn = self.lock()?;
@@ -294,7 +309,7 @@ impl Store for SqliteStore {
             "INSERT INTO records(ts_ms, gate, channel, severity, summary, artifact, trace_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                r.ts_ms as i64,
+                i64::try_from(r.ts_ms).map_err(err)?,
                 r.gate,
                 channel,
                 severity_to(&r.severity)?,
@@ -319,7 +334,7 @@ impl Store for SqliteStore {
             )
             .map_err(err)?;
         let rows = stmt
-            .query_map(params![gate, limit as i64], |row| {
+            .query_map(params![gate, query_limit(limit)?], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
@@ -338,7 +353,7 @@ impl Store for SqliteStore {
                 row.map_err(err)?;
             out.push(Record {
                 id,
-                ts_ms: ts_ms as u64,
+                ts_ms: u64::try_from(ts_ms).map_err(err)?,
                 gate,
                 channel: channel.map(channel_from).transpose()?,
                 severity: severity_from(severity)?,
@@ -362,7 +377,7 @@ impl Store for SqliteStore {
             )
             .map_err(err)?;
         let rows = stmt
-            .query_map(params![trace_id, limit as i64], |row| {
+            .query_map(params![trace_id, query_limit(limit)?], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
@@ -381,7 +396,7 @@ impl Store for SqliteStore {
                 row.map_err(err)?;
             out.push(Record {
                 id,
-                ts_ms: ts_ms as u64,
+                ts_ms: u64::try_from(ts_ms).map_err(err)?,
                 gate,
                 channel: channel.map(channel_from).transpose()?,
                 severity: severity_from(severity)?,
@@ -416,7 +431,7 @@ impl Store for SqliteStore {
         conn.execute(
             "INSERT INTO observations(ts_ms, kind, detail, prev, hash)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![ts_ms as i64, kind, detail, prev, hash],
+            params![i64::try_from(ts_ms).map_err(err)?, kind, detail, prev, hash],
         )
         .map_err(err)?;
         Ok(conn.last_insert_rowid())
@@ -426,7 +441,7 @@ impl Store for SqliteStore {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO counters(\"key\", ts_ms) VALUES (?1, ?2)",
-            params![key, ts_ms as i64],
+            params![key, i64::try_from(ts_ms).map_err(err)?],
         )
         .map_err(err)?;
         Ok(())
@@ -437,11 +452,11 @@ impl Store for SqliteStore {
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM counters WHERE \"key\" = ?1 AND ts_ms >= ?2",
-                params![key, since_ms as i64],
+                params![key, i64::try_from(since_ms).map_err(err)?],
                 |row| row.get(0),
             )
             .map_err(err)?;
-        Ok(n as u64)
+        u64::try_from(n).map_err(err)
     }
 
     fn upsert_todo(&self, t: &Todo) -> aor::Result<()> {
@@ -460,7 +475,7 @@ impl Store for SqliteStore {
                 t.title,
                 t.state,
                 t.owner,
-                t.updated_ms as i64,
+                i64::try_from(t.updated_ms).map_err(err)?,
                 serde_json::to_string(&t.detail).map_err(err)?
             ],
         )
@@ -498,9 +513,12 @@ impl Store for SqliteStore {
                 title,
                 state,
                 owner,
-                updated_ms: updated_ms as u64,
+                updated_ms: u64::try_from(updated_ms).map_err(err)?,
                 detail: detail
-                    .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null))
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| Error::msg("invalid todo detail"))?
                     .unwrap_or(serde_json::Value::Null),
             });
         }
@@ -518,8 +536,8 @@ impl Store for SqliteStore {
                 m.body,
                 serde_json::to_string(&m.tags).map_err(err)?,
                 m.source,
-                m.created_ms as i64,
-                m.updated_ms as i64
+                i64::try_from(m.created_ms).map_err(err)?,
+                i64::try_from(m.updated_ms).map_err(err)?
             ],
         )
         .map_err(err)?;
@@ -538,7 +556,7 @@ impl Store for SqliteStore {
             )
             .map_err(err)?;
         let rows = stmt
-            .query_map(params![kind, limit as i64], |row| {
+            .query_map(params![kind, query_limit(limit)?], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -560,11 +578,14 @@ impl Store for SqliteStore {
                 title,
                 body,
                 tags: tags
-                    .map(|s| serde_json::from_str(&s).unwrap_or_default())
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| Error::msg("invalid memory tags"))?
                     .unwrap_or_default(),
                 source,
-                created_ms: created_ms as u64,
-                updated_ms: updated_ms as u64,
+                created_ms: u64::try_from(created_ms).map_err(err)?,
+                updated_ms: u64::try_from(updated_ms).map_err(err)?,
             });
         }
         Ok(out)
@@ -575,6 +596,58 @@ impl Store for SqliteStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn corrupt_todo_and_memory_json_returns_error() {
+        let (_dir, path) = db_path();
+        let store = SqliteStore::open(&path).unwrap();
+        store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO todos(id, title, state, owner, updated_ms, detail) VALUES ('t1', 'x', 'open', NULL, 1, '{bad')",
+            [],
+        )
+        .unwrap();
+        assert!(store.todos(None).is_err());
+
+        store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO memory(kind, title, body, tags, source, created_ms, updated_ms) VALUES ('fact', 'x', 'y', '{bad', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(store.memory(None, 10).is_err());
+    }
+    #[test]
+    fn nulls_are_compatible_but_negative_timestamps_and_overflow_are_not() {
+        let (_dir, path) = db_path();
+        let store = SqliteStore::open(&path).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO todos(id,title,state,updated_ms) VALUES ('t','a','open',1);
+        INSERT INTO memory(kind,title,body,created_ms,updated_ms) VALUES ('fact','a','b',1,1);",
+            )
+            .unwrap();
+        assert!(store.todos(None).unwrap()[0].detail.is_null());
+        assert!(store.memory(None, 1).unwrap()[0].tags.is_empty());
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE todos SET updated_ms=-1; UPDATE memory SET created_ms=-1;")
+            .unwrap();
+        assert!(store.todos(None).is_err());
+        assert!(store.memory(None, 1).is_err());
+
+        assert!(store.records(None, usize::MAX).is_ok());
+        assert!(store.counter_hit("overflow", u64::MAX).is_err());
+        assert!(store
+            .append_observation("overflow", &serde_json::Value::Null, u64::MAX)
+            .is_err());
+    }
     fn db_path() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agentops.db");

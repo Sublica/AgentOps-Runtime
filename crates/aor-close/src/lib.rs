@@ -297,9 +297,9 @@ fn verified_close(
     ts_ms: u64,
     ctx: &mut dyn GateContext,
 ) -> aor::Result<Vec<Finding>> {
-    let bytes = match ctx.artifacts().read(&reference.artifact) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let bytes = match ctx.artifacts().read_optional(&reference.artifact)? {
+        Some(bytes) => bytes,
+        None => {
             return Ok(vec![rejection(
                 codes::EVIDENCE_MISSING,
                 format!("verification artifact not found: {}", reference.artifact),
