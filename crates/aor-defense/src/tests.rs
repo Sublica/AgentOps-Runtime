@@ -430,3 +430,24 @@ fn artifact_paths_are_confined_and_writes_must_succeed() {
     assert!(DefenseGate.observe(&event, &mut ctx).is_err());
     assert!(ctx.emitted.is_empty());
 }
+
+#[test]
+fn non_hook_dispatch_and_mixed_envelopes_are_checked() {
+    check(
+        EventKind::Dispatch,
+        json!({"source":"cloud","tool_input":{"body":"rm cache"}}),
+        INBOUND_DELETE_REFUSED,
+    );
+    for field in ["text", "instructions", "prompt", "body", "content"] {
+        check(
+            EventKind::Dispatch,
+            json!({"source":"cloud",field:"rm -rf build"}),
+            INBOUND_DELETE_REFUSED,
+        );
+    }
+    check(
+        EventKind::Dispatch,
+        json!({"source":"cloud","command":"true","content":[{"text":"rm build"}]}),
+        INBOUND_DELETE_REFUSED,
+    );
+}

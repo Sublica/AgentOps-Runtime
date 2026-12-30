@@ -184,7 +184,7 @@ pub(crate) fn inspects_files(name: &str) -> bool {
         )
 }
 
-fn git_subcommand(args: &[String]) -> Option<&str> {
+pub(crate) fn git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -192,7 +192,7 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
                 args.next();
             }
             flag if flag.starts_with('-') => continue,
-            command => return Some(command),
+            command => return Some((command, args.as_slice())),
         }
     }
     None
@@ -201,7 +201,7 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
 pub(crate) fn mutates_files(name: &str, args: &[String]) -> bool {
     if name == "git" {
         return matches!(
-            git_subcommand(args),
+            git_subcommand(args).map(|(cmd, _)| cmd),
             Some(
                 "clean"
                     | "reset"
@@ -227,7 +227,7 @@ pub(crate) fn mutates_files(name: &str, args: &[String]) -> bool {
         || is_shell(name)
         || matches!(
             name,
-            "ed" | "ex" | "chflags" | "bun" | "deno" | "write" | "edit" | "sed" | "awk"
+            "ed" | "ex" | "chflags" | "write" | "edit" | "sed" | "awk"
         )
         || matches!(
             name,
@@ -278,17 +278,33 @@ pub(crate) fn is_program(name: &str) -> bool {
                 | "bind"
                 | "listen"
                 | "serve"
+                | "gh"
         )
 }
 
-fn wildcard(word: &str) -> bool {
+pub(crate) fn wildcard(word: &str) -> bool {
     matches!(word, "0.0.0.0" | "::" | "[::]")
         || word.rsplit_once(':').is_some_and(|(ip, port)| {
-            matches!(ip, "0.0.0.0" | "[::]") && port.parse::<u16>().is_ok()
+            matches!(ip, "0.0.0.0" | "[::]" | "" | "*") && port.parse::<u16>().is_ok()
         })
 }
 
 pub(crate) fn public_bind(name: &str, args: &[String]) -> bool {
+    if name.starts_with("python") && args.windows(2).any(|pair| pair == ["-m", "http.server"]) {
+        let mut options = args.iter();
+        let mut host = None;
+        while let Some(arg) = options.next() {
+            if matches!(arg.as_str(), "--bind" | "-b") {
+                host = options.next().map(String::as_str);
+            } else if let Some(value) = arg
+                .strip_prefix("--bind=")
+                .or_else(|| arg.strip_prefix("-b="))
+            {
+                host = Some(value);
+            }
+        }
+        return !matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"));
+    }
     if wildcard(name) {
         return true;
     }
@@ -302,6 +318,8 @@ pub(crate) fn public_bind(name: &str, args: &[String]) -> bool {
         bind |= matches!(
             key,
             "--host"
+                | "--hostname"
+                | "-H"
                 | "--bind"
                 | "--listen"
                 | "--address"
@@ -324,10 +342,12 @@ pub(crate) fn public_bind(name: &str, args: &[String]) -> bool {
 }
 
 pub(crate) fn interpreter(name: &str) -> bool {
-    matches!(name, "perl" | "ruby" | "node" | "nodejs" | "php")
-        || name
-            .strip_prefix("python")
-            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    matches!(
+        name,
+        "perl" | "ruby" | "node" | "nodejs" | "php" | "bun" | "deno"
+    ) || name
+        .strip_prefix("python")
+        .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
 fn looks_like_shell_flag(tok: &str) -> bool {

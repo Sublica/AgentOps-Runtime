@@ -235,7 +235,7 @@ fn expand_tilde_and_home(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(normalized)
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let is_abs = path.is_absolute();
     for comp in path.components() {
@@ -273,7 +273,8 @@ fn classify_protected_segments(path: &Path) -> Option<(TamperTarget, &'static st
         let hooks = child.is_empty() || child.starts_with("hooks");
         let protected = match segment.as_str() {
             ".codex" | ".gemini" | ".ahe" | ".opencode" | ".mcp.json" | ".kimi-code" => true,
-            ".claude" | ".commandcode" => hooks || child.starts_with("settings"),
+            ".claude" => true,
+            ".commandcode" => hooks || child.starts_with("settings"),
             ".cursor" => hooks || child == "mcp.json",
             ".copilot" | ".grok" => hooks,
             ".config" => matches!(child, "opencode" | "kilo" | "devin"),

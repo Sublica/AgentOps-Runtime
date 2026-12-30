@@ -1,5 +1,42 @@
 //! Lexical shell and patch helpers. No evaluation, globbing or variable expansion.
-use std::mem::take;
+use std::{collections::BTreeMap, mem::take};
+
+#[derive(Default)]
+pub(crate) struct ClauseIo {
+    pub outputs: Vec<String>,
+    pub heredocs: Vec<String>,
+    pub expansions: Vec<String>,
+}
+
+// Indexed separately so callers constructing public Clause values remain compatible.
+pub(crate) type ScriptIo = BTreeMap<(usize, usize), ClauseIo>;
+
+enum Redirect {
+    File { output: bool, descriptor: bool },
+    Heredoc { strip_tabs: bool },
+    HereString,
+}
+
+fn heredoc(chars: &mut std::str::Chars<'_>, delimiter: &str, strip_tabs: bool) -> (String, bool) {
+    let mut body = String::new();
+    while !chars.as_str().is_empty() {
+        let rest = chars.as_str();
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        *chars = tail.chars();
+        let line = line.trim_end_matches('\r');
+        let line = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if line == delimiter {
+            return (body, true);
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    (body, false)
+}
 
 /// One simple command with redirects removed from its argument vector.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -18,6 +55,12 @@ pub struct ParsedScript {
 /// Parse shell operators only outside quotes. Substitutions are retained as
 /// separate scripts, so recursive analysis can enforce a single depth bound.
 pub fn parse_script(text: &str) -> ParsedScript {
+    parse_with_io(text).0
+}
+
+pub(crate) fn parse_with_io(text: &str) -> (ParsedScript, ScriptIo) {
+    let mut io = ScriptIo::new();
+    let mut pending = Vec::new();
     let mut script = ParsedScript::default();
     let mut pipeline = Vec::new();
     let mut clause = Clause::default();
@@ -25,12 +68,15 @@ pub fn parse_script(text: &str) -> ParsedScript {
     let mut quote = None;
     let mut word = String::new();
     let mut present = false;
-    let mut redirect = false;
-    let mut descriptor_redirect = false;
+    let mut redirect = None;
+    let mut quoted_delimiter = false;
     loop {
         let next = chars.next();
         let mut c = next.unwrap_or('\n');
         let peek = chars.as_str().chars().next();
+        if matches!(redirect, Some(Redirect::Heredoc { .. })) && matches!(c, '"' | '\'' | '\\') {
+            quoted_delimiter = true;
+        }
         if next.is_none() {
             script.unclosed_construct |= quote.is_some();
         } else if quote == Some('\'') {
@@ -107,13 +153,23 @@ pub fn parse_script(text: &str) -> ParsedScript {
 
         let redir_op = matches!(c, '<' | '>') || (c == '&' && peek == Some('>'));
         if present {
-            if redirect {
-                if descriptor_redirect && word.bytes().all(|b| b.is_ascii_digit()) {
-                    word.clear();
-                } else {
-                    clause.redirections.push(take(&mut word));
+            if let Some(op) = redirect.take() {
+                let key = (script.pipelines.len(), pipeline.len());
+                let target = take(&mut word);
+                match op {
+                    Redirect::Heredoc { strip_tabs } => {
+                        pending.push((key, target, strip_tabs, take(&mut quoted_delimiter)))
+                    }
+                    Redirect::HereString => io.entry(key).or_default().heredocs.push(target),
+                    Redirect::File { output, descriptor } => {
+                        if !descriptor || !target.bytes().all(|b| b.is_ascii_digit()) {
+                            if output {
+                                io.entry(key).or_default().outputs.push(target.clone());
+                            }
+                            clause.redirections.push(target);
+                        }
+                    }
                 }
-                redirect = false;
             } else if redir_op && word.bytes().all(|b| b.is_ascii_digit()) {
                 word.clear();
             } else {
@@ -125,19 +181,66 @@ pub fn parse_script(text: &str) -> ParsedScript {
             if c == '&' {
                 chars.next();
             }
-            if chars.as_str().starts_with('>') || (c == '<' && chars.as_str().starts_with('<')) {
+            if c == '<' && chars.as_str().starts_with('<') {
+                chars.next();
+                redirect = Some(if chars.as_str().starts_with('<') {
+                    chars.next();
+                    Redirect::HereString
+                } else {
+                    let strip_tabs = chars.as_str().starts_with('-');
+                    if strip_tabs {
+                        chars.next();
+                    }
+                    Redirect::Heredoc { strip_tabs }
+                });
+                continue;
+            }
+            if chars.as_str().starts_with('>') {
                 chars.next();
             }
-            descriptor_redirect = chars.as_str().starts_with('&');
+            redirect = Some(Redirect::File {
+                output: c != '<',
+                descriptor: chars.as_str().starts_with('&'),
+            });
             if chars.as_str().starts_with(['!', '|', '&']) {
                 chars.next();
             }
-            redirect = true;
             continue;
         }
         if matches!(c, '\n' | '\r' | ';' | '(' | ')' | '&' | '|') {
-            redirect = false;
-            if !clause.tokens.is_empty() || !clause.redirections.is_empty() {
+            script.unclosed_construct |= matches!(redirect.take(), Some(Redirect::Heredoc { .. }));
+            if c == '\n' {
+                for (key, delimiter, strip_tabs, quoted) in pending.drain(..) {
+                    let (body, closed) = heredoc(&mut chars, &delimiter, strip_tabs);
+                    script.unclosed_construct |= !closed;
+                    let source = io.entry(key).or_default();
+                    if !quoted {
+                        // Unquoted heredocs expand commands even when sent to a data-only program.
+                        let mut input = body.chars();
+                        while let Some(ch) = input.next() {
+                            let (sub, closed) = match ch {
+                                '\\' => {
+                                    input.next();
+                                    continue;
+                                }
+                                '\x60' => consume_backticks(&mut input),
+                                '$' if input.as_str().starts_with('(') => {
+                                    input.next();
+                                    consume_balanced_parens(&mut input)
+                                }
+                                _ => continue,
+                            };
+                            script.unclosed_construct |= !closed;
+                            source.expansions.push(sub);
+                        }
+                    }
+                    source.heredocs.push(body);
+                }
+            }
+            if !clause.tokens.is_empty()
+                || !clause.redirections.is_empty()
+                || io.contains_key(&(script.pipelines.len(), pipeline.len()))
+            {
                 pipeline.push(take(&mut clause));
             }
             let pipe = c == '|' && peek != Some('|');
@@ -152,7 +255,7 @@ pub fn parse_script(text: &str) -> ParsedScript {
             break;
         }
     }
-    script
+    (script, io)
 }
 
 /// File redirect targets in the outer script, excluding descriptor duplication.
@@ -313,6 +416,13 @@ pub(crate) fn executable_basename(raw: &str) -> String {
         raw.rsplit('/').next().unwrap_or(raw)
     };
     let lower = normalized.to_ascii_lowercase();
+    if matches!(
+        raw.rsplit_once('/'),
+        Some(("/bin" | "/usr/bin" | "/sbin" | "/usr/sbin", _))
+    ) && matches!(lower.as_str(), "r[m]" | "r?" | "[r]m" | "?m" | "[r][m]")
+    {
+        return "rm".into();
+    }
     lower
         .strip_suffix(".exe")
         .or_else(|| lower.strip_suffix(".cmd"))

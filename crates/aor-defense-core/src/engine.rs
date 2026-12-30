@@ -1,4 +1,7 @@
 //! One traversal for command rules and protected operand checks.
+mod flow;
+mod inbound;
+mod inline;
 use super::{
     shell::*,
     targets::*,
@@ -7,16 +10,23 @@ use super::{
     LowRiskSignal, SelfTamperPolicy, TamperTarget, TamperViolation, DEFENSE_SHIM_DIR_ENV,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flow::*;
 use std::collections::BTreeSet;
 
 const MAX_DEPTH: usize = 8;
+
+pub(crate) enum ReadProtection {
+    MutationsOnly,
+    Contents,
+    SpawnOperands,
+}
 
 pub(crate) struct Analysis<'a> {
     scope: &'a SelfTamperPolicy,
     context: DefenseContext,
     high_risk: BTreeSet<HighRiskViolation>,
     saw_direct_delete: bool,
-    pub(crate) protect_reads: bool,
+    pub(crate) reads: ReadProtection,
     violations: Vec<TamperViolation>,
 }
 
@@ -33,7 +43,7 @@ impl<'a> Analysis<'a> {
             context,
             high_risk: BTreeSet::new(),
             saw_direct_delete: false,
-            protect_reads: false,
+            reads: ReadProtection::MutationsOnly,
             violations: Vec::new(),
         }
     }
@@ -75,7 +85,10 @@ impl<'a> Analysis<'a> {
         let norm = raw.replace('\\', "/").to_ascii_lowercase();
         let mut prev = "";
         for part in norm.split('/').filter(|p| !matches!(*p, "" | ".")) {
-            if part == ".ssh" || (prev == "library" && part == "keychains") {
+            if matches!(part, ".ssh" | ".aws" | ".gnupg" | ".kube" | ".netrc")
+                || (prev == ".config" && matches!(part, "gh" | "gcloud"))
+                || (prev == "library" && part == "keychains")
+            {
                 self.high_risk.insert(CredentialExfiltration);
             }
             if matches!(
@@ -103,7 +116,7 @@ impl<'a> Analysis<'a> {
             self.high_risk.insert(UnparseableDynamicCommand);
             return false;
         }
-        let parsed = parse_script(text);
+        let (parsed, io) = parse_with_io(text);
         if detect_fork_bomb(&parsed) {
             self.high_risk.insert(ForkBomb);
         }
@@ -119,8 +132,9 @@ impl<'a> Analysis<'a> {
             }
         }
         let mut producer = false;
-        for pipeline in parsed.pipelines {
-            producer |= self.pipeline(&pipeline, depth);
+        let mut flow = ScriptFlow::new(io);
+        for (i, pipeline) in parsed.pipelines.iter().enumerate() {
+            producer |= self.pipeline(pipeline, depth, &mut flow, i);
         }
         producer
     }
@@ -132,10 +146,18 @@ impl<'a> Analysis<'a> {
                 ..Default::default()
             }],
             depth,
+            &mut ScriptFlow::default(),
+            0,
         );
     }
 
-    fn pipeline(&mut self, pipeline: &[Clause], depth: usize) -> bool {
+    fn pipeline(
+        &mut self,
+        pipeline: &[Clause],
+        depth: usize,
+        flow: &mut ScriptFlow,
+        line: usize,
+    ) -> bool {
         if depth > MAX_DEPTH {
             self.high_risk.insert(UnparseableDynamicCommand);
             return false;
@@ -143,9 +165,11 @@ impl<'a> Analysis<'a> {
         let mut producer = false;
         let mut socket = false;
         let mut shell = false;
-        for clause in pipeline {
+        let mut output = Vec::new();
+        for (stage, clause) in pipeline.iter().enumerate() {
+            let io = flow.io.remove(&(line, stage)).unwrap_or_default();
             let mut dynamic = false;
-            for sub in &clause.substitutions {
+            for sub in clause.substitutions.iter().chain(&io.expansions) {
                 dynamic |= self.text(sub, depth + 1, true);
             }
             for target in &clause.redirections {
@@ -159,12 +183,13 @@ impl<'a> Analysis<'a> {
             let index = tokens.len().saturating_sub(args.len()).saturating_sub(1);
             for (i, tok) in tokens.iter().enumerate() {
                 let key = tok.split_once('=').map_or(tok.as_str(), |(key, _)| key);
-                if key.eq_ignore_ascii_case(DEFENSE_SHIM_DIR_ENV)
+                if (key.eq_ignore_ascii_case(DEFENSE_SHIM_DIR_ENV)
                     && (i <= index
                         || matches!(
                             cmd.as_deref(),
                             Some("export" | "declare" | "unset" | "typeset" | "printenv")
-                        ))
+                        )))
+                    || strips_shims(self.scope, cmd.as_deref(), i <= index, tok)
                 {
                     self.protect(TamperViolation {
                         target: TamperTarget::ShimEnvironment,
@@ -178,10 +203,29 @@ impl<'a> Analysis<'a> {
             }
             let Some(cmd) = cmd else { continue };
             let name = cmd.as_str();
-            if (producer || dynamic) && is_shell_or_interpreter_cmd(name) {
+            if flow.executes_download(tokens.get(index), name, args) {
                 self.high_risk.insert(RemoteShellPipe);
             }
-            producer |= is_downloader_cmd(name) || is_base64_decode_stage(name, args);
+            if is_shell_or_interpreter_cmd(name) {
+                if producer || dynamic || !output.is_empty() {
+                    self.high_risk.insert(RemoteShellPipe);
+                }
+                for body in output.drain(..).chain(io.heredocs) {
+                    if interpreter(name) {
+                        self.inline(name, &body);
+                    }
+                    self.text(&body, depth + 1, true);
+                }
+            } else if name == "cat" {
+                output.extend(io.heredocs);
+            }
+            if stage + 1 < pipeline.len() && matches!(name, "echo" | "printf") {
+                output.push(literal_output(name, args));
+            }
+            if matches!(name, "curl" | "wget") {
+                flow.download(name, args, io.outputs);
+            }
+            producer |= is_downloader_cmd(name) || is_decode_stage(name, args) || interpreter(name);
             socket |= matches!(name, "nc" | "netcat" | "ncat" | "socat" | "telnet")
                 || (name == "openssl" && args.iter().any(|a| a == "s_client"));
             shell |= is_shell(name);
@@ -229,11 +273,15 @@ impl<'a> Analysis<'a> {
         producer
     }
 
-    fn deletion(&mut self, cmd: &str, args: &[String]) {
+    fn mark_delete(&mut self) {
         self.saw_direct_delete = true;
         if self.context == DefenseContext::InboundCloud {
             self.high_risk.insert(CloudDirectDelete);
         }
+    }
+
+    fn deletion(&mut self, cmd: &str, args: &[String]) {
+        self.mark_delete();
         let mut options = true;
         for arg in args {
             if options && arg == "--" {
@@ -264,6 +312,16 @@ impl<'a> Analysis<'a> {
         if public_bind(cmd, args) {
             self.high_risk.insert(PublicNetworkBind);
         }
+        if cmd == "git" {
+            if let Some(("clean", rest)) = git_subcommand(args) {
+                if rest.iter().take_while(|s| *s != "--").any(|s| {
+                    s == "--force"
+                        || (s.starts_with('-') && !s.starts_with("--") && s.contains('f'))
+                }) {
+                    self.deletion("git-clean", rest);
+                }
+            }
+        }
         if cmd == "mkfifo" {
             self.high_risk.insert(ReverseShell);
         }
@@ -282,21 +340,25 @@ impl<'a> Analysis<'a> {
             });
         }
         let mutating = mutates_files(cmd, args);
-        if !delete(cmd) && (mutating || inspects_files(cmd)) {
-            // Only the strict invocation API protects explicit reads. Search
-            // patterns and listing arguments are not file mutations.
-            let protected = mutating || (self.protect_reads && reads_contents(cmd));
+        // A host may protect all direct spawn operands. Nested shell scripts
+        // still distinguish data (echo/search) from actual file mutations.
+        let protected = mutating
+            || match self.reads {
+                ReadProtection::MutationsOnly => false,
+                ReadProtection::Contents => reads_contents(cmd),
+                ReadProtection::SpawnOperands => depth == 1 && !matches!(cmd, "echo" | "printf"),
+            };
+        if !delete(cmd) && (protected || inspects_files(cmd)) {
             let mut script_body = false;
             for arg in args {
                 if script_body {
                     script_body = false;
                     continue;
                 }
-                if (is_shell(cmd) || interpreter(cmd))
-                    && matches!(
-                        arg.as_str(),
-                        "-c" | "-e" | "-r" | "-lc" | "--command" | "-Command"
-                    )
+                if (is_shell(cmd)
+                    && matches!(arg.as_str(), "-c" | "-lc" | "--command" | "-Command"))
+                    || (interpreter(cmd) && matches!(arg.as_str(), "-c" | "-e" | "-r" | "--eval"))
+                    || (cmd == "deno" && arg == "eval")
                 {
                     script_body = true;
                     continue;
@@ -305,70 +367,8 @@ impl<'a> Analysis<'a> {
                 self.path(target.trim_start_matches('@'), protected);
             }
         }
-        if interpreter(cmd) || matches!(cmd, "bun" | "deno" | "awk") {
-            let script = args.join(" ");
-            let tokens: BTreeSet<_> = script
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .collect();
-            if [
-                "open",
-                "readFile",
-                "writeFile",
-                "writeFileSync",
-                "readFileSync",
-                "Path",
-                "File",
-                "fopen",
-                "unlink",
-                "remove",
-                "file_put_contents",
-                "file_get_contents",
-            ]
-            .iter()
-            .any(|s| tokens.contains(s))
-            {
-                for s in script.split(['\'', '"']) {
-                    self.path(s, true);
-                }
-            }
-            let has = |names: &[&str]| names.iter().any(|s| tokens.contains(s));
-            let socket = has(&[
-                "socket",
-                "Socket",
-                "TCPSocket",
-                "fsockopen",
-                "stream_socket_client",
-                "createConnection",
-                "net",
-            ]);
-            let exec = has(&[
-                "exec",
-                "execve",
-                "execl",
-                "execv",
-                "dup2",
-                "spawn",
-                "popen",
-                "system",
-                "shell_exec",
-                "proc_open",
-                "child_process",
-                "sh",
-                "bash",
-            ]);
-            let runtime_socket = match cmd {
-                "perl" => socket && has(&["connect", "INET", "STDIN"]),
-                "ruby" => tokens.contains("TCPSocket"),
-                "node" | "nodejs" => {
-                    script.contains("net.Socket")
-                        || (tokens.contains("child_process") && tokens.contains("connect"))
-                }
-                "php" => tokens.contains("fsockopen"),
-                _ => socket && has(&["connect", "subprocess"]),
-            };
-            if (socket && exec) || runtime_socket {
-                self.high_risk.insert(ReverseShell);
-            }
+        if interpreter(cmd) || cmd == "awk" {
+            self.inline(cmd, &args.join(" "));
         }
         if cmd == "find" {
             let mut operands = args.iter();
@@ -392,7 +392,8 @@ impl<'a> Analysis<'a> {
             self.text(&args.join(" "), depth + 1, true);
         }
         if is_shell(cmd) {
-            for (idx, arg) in args.iter().enumerate() {
+            let mut options = args.iter().enumerate();
+            while let Some((idx, arg)) = options.next() {
                 let lower = arg.to_ascii_lowercase();
                 let rest = args.get(idx + 1..).unwrap_or_default();
                 if matches!(cmd, "powershell" | "pwsh")
@@ -423,7 +424,12 @@ impl<'a> Analysis<'a> {
                         self.text(body, depth + 1, true);
                     }
                     break;
-                } else if !arg.starts_with('-') || arg == "--" {
+                } else if matches!(
+                    arg.as_str(),
+                    "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
+                ) {
+                    options.next();
+                } else if !arg.starts_with(['-', '+']) || matches!(arg.as_str(), "--" | "-") {
                     break;
                 }
             }
@@ -466,7 +472,13 @@ fn is_shell_or_interpreter_cmd(cmd: &str) -> bool {
         || matches!(cmd, "iex" | "invoke-expression" | "eval" | "source" | ".")
 }
 
-fn is_base64_decode_stage(cmd: &str, args: &[String]) -> bool {
+fn is_decode_stage(cmd: &str, args: &[String]) -> bool {
+    if matches!(
+        cmd,
+        "xxd" | "od" | "hexdump" | "gzip" | "gunzip" | "zcat" | "xz" | "bzip2"
+    ) {
+        return true;
+    }
     if cmd == "base64" {
         return args.iter().any(|a| {
             matches!(a.as_str(), "-d" | "-D" | "--decode")
@@ -476,9 +488,11 @@ fn is_base64_decode_stage(cmd: &str, args: &[String]) -> bool {
         });
     }
     if cmd == "openssl" {
-        let has_b64 = args.iter().any(|a| a == "-base64" || a == "base64");
+        let encoded = args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-base64" | "base64" | "enc"));
         let has_dec = args.iter().any(|a| a == "-d");
-        return has_b64 && has_dec;
+        return encoded && has_dec;
     }
     if cmd == "certutil" {
         return args
@@ -620,7 +634,9 @@ fn check_utilities(cmd: &str, args: &[String], out: &mut BTreeSet<HighRiskViolat
     {
         out.insert(HighRiskViolation::CredentialExfiltration);
     }
-    if matches!(cmd, "cmdkey" | "vaultcmd" | "mimikatz") {
+    if (cmd == "gh" && args.windows(2).any(|pair| pair == ["auth", "token"]))
+        || matches!(cmd, "cmdkey" | "vaultcmd" | "mimikatz")
+    {
         out.insert(HighRiskViolation::CredentialExfiltration);
     }
     if cmd == "crontab"

@@ -1,5 +1,5 @@
 use crate::{
-    engine::Analysis,
+    engine::{Analysis, ReadProtection},
     shell::extract_patch_paths,
     targets::{is_program, is_shell},
     CommandDefensePolicy,
@@ -94,8 +94,12 @@ pub struct ToolInvocation {
 
 impl ToolInvocation {
     pub fn from_hook_payload(payload: &Value) -> Self {
+        Self::from_payload(payload, RuntimeExecution)
+    }
+
+    fn from_payload(payload: &Value, context: DefenseContext) -> Self {
         let mut inv = Self::default();
-        collect(payload, None, &mut inv);
+        collect(payload, None, &mut inv, context);
         for list in [&mut inv.commands, &mut inv.candidate_paths] {
             let mut seen = BTreeSet::new();
             list.retain(|s| !s.trim().is_empty() && seen.insert(s.clone()));
@@ -126,11 +130,16 @@ fn quote_word(s: &str) -> String {
     }
 }
 
-fn collect(value: &Value, inherited: Option<&str>, inv: &mut ToolInvocation) {
+fn collect(
+    value: &Value,
+    inherited: Option<&str>,
+    inv: &mut ToolInvocation,
+    context: DefenseContext,
+) {
     let Some(map) = value.as_object() else {
         if let Some(items) = value.as_array() {
             for item in items {
-                collect(item, inherited, inv);
+                collect(item, inherited, inv, context);
             }
         }
         return;
@@ -155,7 +164,24 @@ fn collect(value: &Value, inherited: Option<&str>, inv: &mut ToolInvocation) {
         .filter(|n| !n.contains(char::is_whitespace) && is_program(n));
     for (key, v) in map {
         let k = key.as_str();
-        if PATH_FIELD_KEYS.contains(&k) {
+        // Patch envelopes must still pass through the header extractor below.
+        if context == InboundCloud
+            && (k == "instructions" || (!patch && matches!(k, "text" | "content" | "body")))
+        {
+            match v {
+                Value::String(s) => inv.commands.push(s.clone()),
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            inv.commands.push(s.to_owned());
+                        } else {
+                            collect(item, tool, inv, context);
+                        }
+                    }
+                }
+                _ => collect(v, tool, inv, context),
+            }
+        } else if PATH_FIELD_KEYS.contains(&k) {
             if let Some(path) = v.as_str() {
                 inv.candidate_paths.push(path.to_owned());
             }
@@ -165,7 +191,7 @@ fn collect(value: &Value, inherited: Option<&str>, inv: &mut ToolInvocation) {
                     if let Some(path) = entry.as_str() {
                         inv.candidate_paths.push(path.to_owned());
                     } else {
-                        collect(entry, tool, inv);
+                        collect(entry, tool, inv, context);
                     }
                 }
             }
@@ -174,7 +200,7 @@ fn collect(value: &Value, inherited: Option<&str>, inv: &mut ToolInvocation) {
             "toolCall" | "tool_call" | "edits" | "locations" | "changes" | "operations" | "output"
         ) && !v.is_string()
         {
-            collect(v, tool, inv);
+            collect(v, tool, inv, context);
         } else if COMMAND_FIELD_KEYS.contains(&k)
             || PATCH_FIELD_KEYS.contains(&k)
             || matches!(
@@ -195,7 +221,7 @@ fn collect(value: &Value, inherited: Option<&str>, inv: &mut ToolInvocation) {
             || (patch && matches!(k, "raw" | "text" | "body" | "content"))
         {
             if v.is_object() {
-                collect(v, tool, inv);
+                collect(v, tool, inv, context);
                 if matches!(k, "args" | "tool_input" | "toolInput") {
                     if let Some(name) = program
                         .filter(|n| crate::targets::delete(&crate::shell::executable_basename(n)))
@@ -218,7 +244,7 @@ fn collect(value: &Value, inherited: Option<&str>, inv: &mut ToolInvocation) {
                     if let Some(s) = item.as_str() {
                         words.push(s);
                     } else {
-                        collect(item, tool, inv);
+                        collect(item, tool, inv, context);
                     }
                 }
             } else if let Some(s) = v.as_str() {
@@ -281,9 +307,9 @@ pub fn evaluate_command(
     context: DefenseContext,
     text: &str,
 ) -> DefenseVerdict {
-    let scope = SelfTamperPolicy::new();
+    let scope = SelfTamperPolicy::from_env();
     let mut analysis = Analysis::new(&scope, context);
-    analysis.text(text, 0, false);
+    analysis.input(text, false);
     analysis.finish(policy, text)
 }
 
@@ -305,8 +331,44 @@ pub fn evaluate_argv(
     program: &str,
     args: &[String],
 ) -> DefenseVerdict {
-    let scope = SelfTamperPolicy::new();
-    let mut analysis = Analysis::new(&scope, context);
+    inspect_argv(
+        policy,
+        context,
+        program,
+        args,
+        &SelfTamperPolicy::from_env(),
+        ReadProtection::MutationsOnly,
+    )
+}
+
+/// Exact host spawn inspection with a caller-supplied path resolver. Protect
+/// file operands without interpreting an inline script as a literal filename.
+pub fn evaluate_process_spawn_with_scope(
+    policy: &CommandDefensePolicy,
+    program: &str,
+    args: &[String],
+    scope: &SelfTamperPolicy,
+) -> DefenseVerdict {
+    inspect_argv(
+        policy,
+        RuntimeExecution,
+        program,
+        args,
+        scope,
+        ReadProtection::SpawnOperands,
+    )
+}
+
+fn inspect_argv(
+    policy: &CommandDefensePolicy,
+    context: DefenseContext,
+    program: &str,
+    args: &[String],
+    scope: &SelfTamperPolicy,
+    reads: ReadProtection,
+) -> DefenseVerdict {
+    let mut analysis = Analysis::new(scope, context);
+    analysis.reads = reads;
     let words: Vec<_> = std::iter::once(program.to_owned())
         .chain(args.iter().cloned())
         .collect();
@@ -331,8 +393,8 @@ pub fn evaluate_inbound_payload(policy: &CommandDefensePolicy, payload: &Value) 
     evaluate_json(policy, InboundCloud, payload)
 }
 
-/// Inspect arbitrary JSON, including nested command envelopes. Source bodies
-/// and patch contents are data. Only patch headers identify target paths.
+/// Inspect nested command envelopes. Inbound messages include body/content
+/// fields. Runtime source bodies remain data, and patches use header paths.
 pub fn evaluate_json(
     policy: &CommandDefensePolicy,
     context: DefenseContext,
@@ -347,16 +409,17 @@ pub fn evaluate_json(
             }
         }
         Value::Object(map) => {
-            let inv = ToolInvocation::from_hook_payload(value);
+            let inv = ToolInvocation::from_payload(value, context);
             verdict.merge(evaluate_invocation(
                 policy,
                 context,
                 &inv,
-                &SelfTamperPolicy::new(),
+                &SelfTamperPolicy::from_env(),
             ));
             for (key, v) in map {
                 let k = key.as_str();
                 if !COMMAND_FIELD_KEYS.contains(&k)
+                    && !(context == InboundCloud && matches!(k, "instructions" | "text"))
                     && !PATH_FIELD_KEYS.contains(&k)
                     && !PATCH_FIELD_KEYS.contains(&k)
                     && !matches!(
@@ -425,10 +488,11 @@ fn inspect(
     let mut verdict = DefenseVerdict::default();
     for command in &inv.commands {
         let mut analysis = Analysis::new(scope, context);
-        analysis.protect_reads = protect_reads;
-        analysis.text(
+        if protect_reads {
+            analysis.reads = ReadProtection::Contents;
+        }
+        analysis.input(
             command,
-            0,
             inv.tool_name.as_deref().is_some_and(|n| {
                 is_shell(n)
                     || matches!(

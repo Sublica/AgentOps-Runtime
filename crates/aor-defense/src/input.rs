@@ -3,8 +3,8 @@
 use super::Decision;
 use aor::{Event, EventKind};
 use aor_defense_core::{
-    evaluate_invocation, CommandDefensePolicy, DefenseContext, HighRiskViolation, SelfTamperPolicy,
-    ToolInvocation,
+    evaluate_invocation, evaluate_json, CommandDefensePolicy, DefenseContext, HighRiskViolation,
+    SelfTamperPolicy, ToolInvocation,
 };
 use serde_json::Value;
 
@@ -54,10 +54,6 @@ pub(super) fn assess(event: &Event) -> Option<Decision> {
 }
 
 fn payload(value: &Value, cloud: bool) -> Option<Decision> {
-    let invocation = ToolInvocation::from_hook_payload(value);
-    if invocation.commands.is_empty() && invocation.candidate_paths.is_empty() {
-        return None;
-    }
     let context = if cloud {
         DefenseContext::InboundCloud
     } else {
@@ -69,7 +65,23 @@ fn payload(value: &Value, cloud: bool) -> Option<Decision> {
         enabled: false,
         ..Default::default()
     };
-    let verdict = evaluate_invocation(&policy, context, &invocation, &SelfTamperPolicy::new());
+    let invocation = ToolInvocation::from_hook_payload(value);
+    let verdict = if cloud {
+        // A dispatch can mix hook commands with independent prompt/body fields.
+        evaluate_json(&policy, context, value)
+    } else if invocation.commands.is_empty() && invocation.candidate_paths.is_empty() {
+        let verdict = evaluate_json(&policy, context, value);
+        if !verdict.has_high_risk()
+            && !["text", "instructions", "prompt"]
+                .iter()
+                .any(|k| value.get(k).is_some())
+        {
+            return None;
+        }
+        verdict
+    } else {
+        evaluate_invocation(&policy, context, &invocation, &SelfTamperPolicy::from_env())
+    };
     Some(
         if verdict.high_risk.contains(&HighRiskViolation::SelfTamper) {
             Decision::SelfTamper
