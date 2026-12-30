@@ -1,11 +1,11 @@
 [package]
 name = "aor"
 description = "AgentOps-Runtime core contracts: gate descriptor, enforcement profiles, events, findings, evidence records, store traits and threshold primitives. Gates are one crate each under crates/; this crate holds only gate-neutral machinery."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-repository = "https://github.com/Unka-Malloc/AgentOps-Runtime"
+repository = "https://github.com/Sublica/AgentOps-Runtime"
 readme = "README.md"
 keywords = ["agent", "gate", "runtime", "observability"]
 categories = ["development-tools"]

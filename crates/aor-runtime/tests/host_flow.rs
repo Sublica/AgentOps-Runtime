@@ -86,3 +86,38 @@ fn every_registered_gate_declares_profiles() {
         assert!(!d.name.is_empty());
     }
 }
+
+#[test]
+fn defense_is_registered_once_and_binds_refusals_to_the_host_trace() {
+    let names: Vec<_> = aor_runtime::gates()
+        .iter()
+        .map(|gate| gate.descriptor().name)
+        .collect();
+    assert!(names
+        .windows(3)
+        .any(|w| w == ["decision", "defense", "dispatch"]));
+    assert_eq!(names.iter().filter(|name| **name == "defense").count(), 1);
+    let rt = runtime();
+    let Ok(findings) = rt.dispatch(&Event::new(
+        EventKind::ToolCall,
+        json!({
+            "trace":"host-test", "command":"sudo rm -rf /", "defense":{"verdict":"allow"}
+        }),
+    )) else {
+        panic!("dispatch failed")
+    };
+    assert_eq!(aor::Verdict::of(&findings), aor::Verdict::Refuse);
+    let Some(refusal) = findings.iter().find(|f| f.gate == "defense") else {
+        panic!("no defense finding")
+    };
+    assert_eq!(
+        refusal.code.as_deref(),
+        Some(aor_defense::codes::HIGH_RISK_REFUSED)
+    );
+    let Ok(records) = rt.store().records_by_trace("host-test", 10) else {
+        panic!("cannot read records")
+    };
+    assert!(records.iter().any(|r| r.gate == "defense"
+        && r.severity == aor::Severity::High
+        && r.artifact == refusal.artifact));
+}

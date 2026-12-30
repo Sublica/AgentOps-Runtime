@@ -3,9 +3,9 @@
 Two complementary frameworks abstract over agent hosts in **opposite
 directions**. They are complementary, not competing:
 
-- [Adapter-For-All-Agents](https://github.com/Unka-Malloc/Adapters-for-All-Agents)
+- [Adapter-For-All-Agents](https://github.com/Sublica/Adapters-for-All-Agents)
   (crate [`a4aa`](https://crates.io/crates/a4aa)) and
-  [Agents-With-Profiles](https://github.com/Unka-Malloc/Agents-With-Profiles)
+  [Agents-With-Profiles](https://github.com/Sublica/Agents-with-Profiles)
   (crate [`agents-with-profiles`](https://crates.io/crates/agents-with-profiles))
   take the **bottom-up** direction: agent-native capability → common
   language. The native agent is maximal; the framework translates
@@ -89,6 +89,8 @@ semantics to fit.
 - `aor` — gate-neutral core contracts and in-memory test implementations.
 - Independent `aor-<gate>` crates — one policy mechanism each, depending on
   `aor` rather than sibling gates.
+- [`aor-defense-core`](defense-api.md) — standalone command, path and hook
+  checks. The defense gate owns event mapping and evidence binding.
 - `aor-store` — the SQLite adapter, owning its schema and migrations.
 - `aor-migrate` — the import utility.
 - `aor-runtime` — the only all-gate assembly, plus the CLI and resident stdio

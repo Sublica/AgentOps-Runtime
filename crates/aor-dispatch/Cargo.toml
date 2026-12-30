@@ -1,11 +1,11 @@
 [package]
 name = "aor-dispatch"
 description = "AgentOps-Runtime gate: Dispatch-Gate."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-repository = "https://github.com/Unka-Malloc/AgentOps-Runtime"
+repository = "https://github.com/Sublica/AgentOps-Runtime"
 readme = "../../README.md"
 keywords = ["aor", "agentops", "gate", "dispatch"]
 
@@ -14,7 +14,7 @@ name = "aor_dispatch"
 path = "src/lib.rs"
 
 [dependencies]
-aor = { path = "../..", version = "0.3.0" }
+aor = { path = "../..", version = "0.4.0" }
 serde_json = "1"
 
 [lints]

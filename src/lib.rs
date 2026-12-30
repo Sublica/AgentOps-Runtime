@@ -171,9 +171,53 @@ pub enum EvidenceCheck {
 pub struct VerificationEvidence {
     pub task: String,
     pub head_sha: String,
+    #[serde(serialize_with = "serialize_command")]
     pub command: String,
     pub result: String,
     pub ts_ms: u64,
+}
+
+// Free text may include quoted, multiline or split credentials. Once a marker
+// is present, retain the digest of the whole field instead of guessing where
+// a value ends. Classification still runs on the original command.
+fn credential_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.ends_with("token"))
+        || [
+            "bearer",
+            "authorization:",
+            "private key",
+            "private_key",
+            "private-key",
+            "privatekey",
+            "api_key",
+            "api-key",
+            "apikey",
+            "password",
+            "passwd",
+            "secret",
+            "access_key",
+            "access-key",
+            "accesskey",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn serialize_command<S: serde::Serializer>(
+    command: &str,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if credential_marker(command) {
+        serializer.serialize_str(&format!(
+            "[redacted] sha256 {}",
+            sha256_hex(command.as_bytes())
+        ))
+    } else {
+        serializer.serialize_str(command)
+    }
 }
 
 impl VerificationEvidence {
@@ -294,6 +338,23 @@ pub struct Event {
 }
 
 impl Event {
+    /// Observation for durable storage. Keep credential-bearing inputs out of
+    /// the log even when the host records the event before running any gates.
+    pub fn observation_detail(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        if matches!(
+            self.kind,
+            EventKind::Dispatch | EventKind::ToolCall | EventKind::Verify
+        ) {
+            let input = self.detail.to_string();
+            if credential_marker(&input) {
+                return std::borrow::Cow::Owned(serde_json::json!({
+                    "redacted": true, "input_sha256": sha256_hex(input.as_bytes())
+                }));
+            }
+        }
+        std::borrow::Cow::Borrowed(&self.detail)
+    }
+
     pub fn new(kind: EventKind, detail: serde_json::Value) -> Self {
         Self {
             kind,

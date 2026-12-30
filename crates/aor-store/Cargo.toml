@@ -1,11 +1,11 @@
 [package]
 name = "aor-store"
 description = "AgentOps-Runtime store: production SQLite implementation of the aor::Store contract."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-repository = "https://github.com/Unka-Malloc/AgentOps-Runtime"
+repository = "https://github.com/Sublica/AgentOps-Runtime"
 readme = "../../README.md"
 keywords = ["aor", "agentops", "store", "sqlite"]
 
@@ -14,8 +14,8 @@ name = "aor_store"
 path = "src/lib.rs"
 
 [dependencies]
-aor = { path = "../..", version = "0.3.0" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+aor = { path = "../..", version = "0.4.0" }
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde_json = "1"
 
 [dev-dependencies]

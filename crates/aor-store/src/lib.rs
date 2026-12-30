@@ -239,12 +239,13 @@ fn migrate(conn: &mut Connection) -> aor::Result<()> {
                 "unsupported registered migration {recorded}"
             )));
         }
-        if recorded >= i64::try_from(next).map_err(err)? {
+        let version = i64::try_from(next).map_err(err)?;
+        if recorded >= version {
             // Older writers committed the ledger before stamping user_version.
             let registered: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
-                    [next],
+                    [version],
                     |row| row.get(0),
                 )
                 .map_err(err)?;
@@ -255,13 +256,14 @@ fn migrate(conn: &mut Connection) -> aor::Result<()> {
             tx.execute_batch(step.sql).map_err(err)?;
             tx.execute(
                 "INSERT INTO schema_migrations(version, applied_ms) VALUES (?1, ?2)",
-                params![next, i64::try_from(aor::now_ms()).map_err(err)?],
+                params![version, i64::try_from(aor::now_ms()).map_err(err)?],
             )
             .map_err(err)?;
         }
         tx.prepare(step.check)
             .map_err(|e| Error::msg(format!("migration {next} schema mismatch: {e}")))?;
-        tx.pragma_update(None, "user_version", next).map_err(err)?;
+        tx.pragma_update(None, "user_version", version)
+            .map_err(err)?;
         tx.commit().map_err(err)?;
         if next == MIGRATIONS.len() {
             return Ok(());

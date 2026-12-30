@@ -42,6 +42,7 @@ pub fn gates() -> Vec<Box<dyn Gate>> {
     vec![
         Box::new(aor_close::CloseGate),
         Box::new(aor_decision::DecisionGate),
+        Box::new(aor_defense::DefenseGate),
         Box::new(aor_dispatch::DispatchGate),
         Box::new(aor_handoff::HandoffGate),
         Box::new(aor_payload::PayloadGate),
@@ -57,7 +58,7 @@ pub fn gate_descriptors() -> Vec<&'static GateDescriptor> {
 }
 
 /// The assembled runtime: gates over a shared store + artifact sink.
-/// One event turns into per-gate findings plus emitted records; the raw
+/// One event turns into per-gate findings plus emitted records; the credential-filtered
 /// observation is persisted unconditionally so the SQLite store refreshes
 /// alongside every observation.
 pub struct Runtime {
@@ -107,7 +108,7 @@ impl Runtime {
     }
 
     /// Route one host event through every gate. Returns all findings;
-    /// emitted records and the raw observation are persisted. A gate's
+    /// emitted records and the credential-filtered observation are persisted. A gate's
     /// failure never propagates to a sibling: it is caught, recorded as
     /// a durable observation and reported as a runtime-attributed
     /// finding, and the fan-out continues.
@@ -117,7 +118,7 @@ impl Runtime {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| format!("{:?}", event.kind));
         self.store
-            .append_observation(&kind, &event.detail, event.ts_ms)?;
+            .append_observation(&kind, &event.observation_detail(), event.ts_ms)?;
         let trace_id = aor::trace_id_from_detail(&event.detail);
         let mut effective_event;
         let mut findings = Vec::new();

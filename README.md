@@ -9,9 +9,9 @@ Design premise: **the runtime language is maximal** — gates define full
 semantics and host adapters project the subset each host can express.
 The complementary bottom-up direction (agent-native capability lifted
 into a common language) is
-[Adapter-For-All-Agents](https://github.com/Unka-Malloc/Adapters-for-All-Agents)
+[Adapter-For-All-Agents](https://github.com/Sublica/Adapters-for-All-Agents)
 (`a4aa`) and
-[Agents-With-Profiles](https://github.com/Unka-Malloc/Agents-With-Profiles)
+[Agents-With-Profiles](https://github.com/Sublica/Agents-with-Profiles)
 (`agents-with-profiles`). See
 [docs/design-direction.md](docs/design-direction.md).
 
@@ -30,6 +30,7 @@ Pi agent (baseline executor)
 AgentOps-Runtime (this repo)
   aor            core contracts + in-memory test implementations
   aor-<gate>     one crate per mechanism — policy only, no host code
+  aor-defense-core  standalone command analysis and hook verdicts
   aor-store      SQLite adapter
   aor-migrate    import utility
   aor-runtime    only all-gate assembly + CLI/stdio
@@ -65,6 +66,7 @@ in-memory fixtures, not durable production storage.
 | verify | `aor-verify` | targeted checks free; full regression once; HEAD-bound evidence with digest |
 | close | `aor-close` | stale delivery harvest; main/worktree reconciliation; evidence-bound DoD |
 | decision | `aor-decision` | decision artifacts with stable id+digest; reference, not paraphrase |
+| defense | `aor-defense` | checks commands and upstream verdicts for destructive actions, inbound deletion and defense tampering, with redacted evidence |
 | resource | `aor-resource` | manifest-declared shared/exclusive resources; intersection checks; exclusive-lease renewal diagnostics |
 | wait | `aor-wait` | completion notifications over polling; bounded backoff |
 
@@ -76,6 +78,18 @@ and `aor-close` bind claims to artifact bytes and report findings with
 stable, machine-readable codes (`handoff.*`, `verify.*`, `close.*`).
 Gates still emit findings only: `High` folds to `Verdict::Refuse` and
 the host channel that owns the action decides whether to fail closed.
+
+The 0.4.0 gate uses [`aor-defense-core` 0.1.0](crates/aor-defense-core/README.md).
+Hosts can use the [defense API](docs/defense-api.md) without linking the
+runtime or its SQLite adapter.
+
+`aor-defense` checks dispatch, tool-call and verify events. It combines
+structured verdicts with checks on the original payload. Each decision binds
+the input digest to a `defense/<trace-or-timestamp>-<digest-prefix>.json`
+artifact. Command text and free-form reasons stay out of these artifacts.
+When credential markers are present, the runtime logs the observation digest
+and verification evidence replaces sensitive commands with their digest.
+Hosts must still keep credentials out of identifiers and metadata.
 
 `aor-verify` writes `verify/<task>-<lowercase head_sha>.json` when both
 `head_sha` and `result` are present. A half-declared binding, an
