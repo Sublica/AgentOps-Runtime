@@ -127,36 +127,42 @@ impl Gate for CloseGate {
             )]);
         };
 
-        let check = reference.check(ctx.artifacts())?;
-        let (code, message) = match check {
-            EvidenceCheck::Verified => {
+        let bytes = ctx.artifacts().read_optional(&reference.artifact)?;
+        let check = bytes
+            .as_deref()
+            .map_or(EvidenceCheck::ArtifactMissing, |data| {
+                reference.check_bytes(data)
+            });
+        let (code, message) = match (check, bytes) {
+            (EvidenceCheck::Verified, Some(bytes)) => {
                 return verified_close(
                     todo_id,
                     &reference,
+                    &bytes,
                     &event.detail,
                     event.ts_ms,
                     ctx,
                 );
             }
-            EvidenceCheck::ArtifactMissing => (
+            (_, None) | (EvidenceCheck::ArtifactMissing, _) => (
                 codes::EVIDENCE_MISSING,
                 format!("verification artifact not found: {}", reference.artifact),
             ),
-            EvidenceCheck::DigestMissing => (
+            (EvidenceCheck::DigestMissing, _) => (
                 codes::DIGEST_MISSING,
                 format!(
                     "verification evidence carries no digest — cannot bind: {}",
                     reference.artifact
                 ),
             ),
-            EvidenceCheck::DigestMalformed => (
+            (EvidenceCheck::DigestMalformed, _) => (
                 codes::DIGEST_MALFORMED,
                 format!(
                     "verification evidence digest is not a 64-character hexadecimal sha256: {}",
                     reference.artifact
                 ),
             ),
-            EvidenceCheck::DigestMismatch { declared, computed } => (
+            (EvidenceCheck::DigestMismatch { declared, computed }, _) => (
                 codes::DIGEST_MISMATCH,
                 format!(
                     "verification evidence drifted from declared digest: {} (declared {}…, computed {}…)",
@@ -290,21 +296,12 @@ fn evidence_ref(detail: &serde_json::Value) -> Option<EvidenceRef> {
 fn verified_close(
     todo_id: &str,
     reference: &EvidenceRef,
+    bytes: &[u8],
     detail: &serde_json::Value,
     ts_ms: u64,
     ctx: &mut dyn GateContext,
 ) -> aor::Result<Vec<Finding>> {
-    let bytes = match ctx.artifacts().read_optional(&reference.artifact)? {
-        Some(bytes) => bytes,
-        None => {
-            return Ok(vec![rejection(
-                codes::EVIDENCE_MISSING,
-                format!("verification artifact not found: {}", reference.artifact),
-                &reference.artifact,
-            )])
-        }
-    };
-    let evidence: VerificationEvidence = match serde_json::from_slice(&bytes) {
+    let evidence: VerificationEvidence = match serde_json::from_slice(bytes) {
         Ok(evidence) => evidence,
         Err(e) => {
             return Ok(vec![rejection(
@@ -371,7 +368,6 @@ fn verified_close(
     }
 
     let digest = reference.sha256.as_deref().unwrap_or_default();
-    let digest8 = digest.get(..16).unwrap_or(digest);
     ctx.emit(Record {
         id: 0,
         ts_ms,
@@ -379,7 +375,7 @@ fn verified_close(
         channel: None,
         severity: Severity::Info,
         summary: format!(
-            "close {todo_id} verified against {} sha256 {digest8}",
+            "close {todo_id} verified against {} sha256 {digest}",
             reference.artifact
         ),
         artifact: Some(reference.artifact.clone()),
@@ -600,6 +596,38 @@ mod tests {
         assert_eq!(record.gate, "close");
         assert_eq!(record.artifact.as_deref(), Some(artifact.as_str()));
         assert!(record.summary.contains("t9"));
+    }
+
+    #[test]
+    fn close_parses_only_the_bytes_it_checked() {
+        struct SingleRead(std::sync::Mutex<Option<Vec<u8>>>);
+        impl ArtifactSink for SingleRead {
+            fn write(&self, _: &str, _: &[u8]) -> aor::Result<String> {
+                Err(aor::Error::msg("read only"))
+            }
+            fn read(&self, _: &str) -> aor::Result<Vec<u8>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| aor::Error::msg("second read"))
+            }
+        }
+        let source = make_ctx();
+        let (artifact, digest) = bind_evidence(&source, "t9");
+        let bytes = source.artifacts.read(&artifact).unwrap();
+        let mut ctx = TestContext::new(
+            MemStore::new(),
+            SingleRead(std::sync::Mutex::new(Some(bytes))),
+        );
+        let event = Event::new(
+            EventKind::Close,
+            serde_json::json!({
+                "todo_id":"t9", "verify_artifact":artifact, "verify_sha256":digest
+            }),
+        );
+        let findings = CloseGate.observe(&event, &mut ctx).unwrap();
+        assert_eq!(findings[0].code.as_deref(), Some(codes::VERIFIED));
     }
 
     #[test]

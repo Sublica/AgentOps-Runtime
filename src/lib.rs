@@ -134,20 +134,25 @@ impl EvidenceRef {
             Some(bytes) => bytes,
             None => return Ok(EvidenceCheck::ArtifactMissing),
         };
+        Ok(self.check_bytes(&bytes))
+    }
+
+    /// Check the same snapshot the caller will parse.
+    pub fn check_bytes(&self, bytes: &[u8]) -> EvidenceCheck {
         let Some(declared) = self.sha256.as_deref() else {
-            return Ok(EvidenceCheck::DigestMissing);
+            return EvidenceCheck::DigestMissing;
         };
         if !is_sha256_hex(declared) {
-            return Ok(EvidenceCheck::DigestMalformed);
+            return EvidenceCheck::DigestMalformed;
         }
-        let computed = sha256_hex(&bytes);
+        let computed = sha256_hex(bytes);
         if declared.eq_ignore_ascii_case(&computed) {
-            Ok(EvidenceCheck::Verified)
+            EvidenceCheck::Verified
         } else {
-            Ok(EvidenceCheck::DigestMismatch {
+            EvidenceCheck::DigestMismatch {
                 declared: declared.to_string(),
                 computed,
-            })
+            }
         }
     }
 }
@@ -252,15 +257,29 @@ pub fn verification_passed(result: &str) -> bool {
     )
 }
 
-/// Canonical opaque identifier for a stored verification evidence digest.
-///
-/// Built from the first 16 lowercase hex characters of the canonical 64-char
-/// sha256 digest so `verify` can emit a compact handle that `close` resolves
-/// back to the full `{ artifact, sha256 }` [`EvidenceRef`].
+/// Structured verify record summary. The record's artifact field holds
+/// the sink reference. No command or result is needed to select a run.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VerificationBinding {
+    pub task: String,
+    pub head_sha: String,
+    pub sha256: String,
+}
+
+/// New handles carry the entire digest. The runtime also reads legacy short IDs.
 pub fn verification_id_for_digest(digest: &str) -> String {
-    let lower = digest.to_ascii_lowercase();
-    let short = lower.get(..16).unwrap_or(&lower);
-    format!("verify-{short}")
+    format!("verify-{}", digest.to_ascii_lowercase())
+}
+
+fn immutable_artifact(id: &str) -> bool {
+    // Filesystems may resolve case variants to the same object.
+    let mut parts = id.split('/');
+    parts
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("verify"))
+        && parts
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("objects") || s.eq_ignore_ascii_case("ids"))
 }
 
 /// Execution channel a gate profile targets. Strength is decided by the
@@ -654,7 +673,8 @@ pub trait Store: Send + Sync {
 
 /// Durable artifact sink: handoff indexes, decision memos, evidence files.
 /// Returns a stable artifact id (a path or digest) callers embed in
-/// records and references.
+/// records and references. Sinks must publish `verify/objects/` and
+/// `verify/ids/` without replacement, allowing identical retries.
 pub trait ArtifactSink: Send + Sync {
     fn write(&self, name: &str, bytes: &[u8]) -> Result<String>;
     fn read(&self, artifact: &str) -> Result<Vec<u8>>;
@@ -975,6 +995,11 @@ pub mod mem {
             // Artifact id == the caller's name, matching fs::FsArtifacts'
             // relative-path semantics: read() resolves the same string.
             let id = name.trim_start_matches('/').to_string();
+            if immutable_artifact(&id) && m.get(&id).is_some_and(|old| old != bytes) {
+                return Err(Error::msg(
+                    "immutable artifact already exists with different bytes",
+                ));
+            }
             m.insert(id.clone(), bytes.to_vec());
             Ok(id)
         }
@@ -1109,10 +1134,32 @@ pub mod fs {
         fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {
             let (path, id) = self.contained(name)?;
             ensure_external_data_path(&path)?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::msg(e.to_string()))?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| Error::msg("missing artifact parent"))?;
+            std::fs::create_dir_all(parent).map_err(|e| Error::msg(e.to_string()))?;
+            if immutable_artifact(&id) {
+                use std::io::Write;
+                // Publish only complete bytes. Concurrent producers may race
+                // to install the same object, but can never replace it.
+                let mut file = tempfile::NamedTempFile::new_in(parent)
+                    .map_err(|e| Error::msg(format!("stage artifact: {e}")))?;
+                file.write_all(bytes)
+                    .and_then(|()| file.as_file().sync_all())
+                    .map_err(|e| Error::msg(format!("write artifact: {e}")))?;
+                if let Err(e) = file.persist_noclobber(&path) {
+                    if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(Error::msg(format!("publish artifact: {e}")));
+                    }
+                    if self.read(&id)? != bytes {
+                        return Err(Error::msg(
+                            "immutable artifact already exists with different bytes",
+                        ));
+                    }
+                }
+            } else {
+                std::fs::write(&path, bytes).map_err(|e| Error::msg(e.to_string()))?;
             }
-            std::fs::write(&path, bytes).map_err(|e| Error::msg(e.to_string()))?;
             Ok(id)
         }
 
@@ -1378,7 +1425,7 @@ mod evidence_tests {
         assert!(verification_id_for_digest(&digest).starts_with("verify-"));
         assert_eq!(
             verification_id_for_digest(&digest).len(),
-            "verify-".len() + 16
+            "verify-".len() + 64
         );
         assert_eq!(
             verification_id_for_digest(&digest.to_uppercase()),

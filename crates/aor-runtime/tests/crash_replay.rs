@@ -82,9 +82,11 @@ fn a_crash_replays_store_state_and_the_chain_keeps_chaining() {
         );
         let records = rt.store().records(Some("verify"), 10).expect("records");
         assert_eq!(records.len(), 1);
+        let binding: aor::VerificationBinding = serde_json::from_str(&records[0].summary).unwrap();
+        assert_eq!(binding.task, "crash-task");
         assert_eq!(
-            records[0].artifact.as_deref(),
-            Some("verify/crash-task-0123456789abcdef.json")
+            records[0].artifact.as_ref().unwrap(),
+            &format!("verify/objects/{}.json", binding.sha256)
         );
 
         let findings = rt.dispatch(&verify_event()).expect("dispatch");
@@ -105,4 +107,82 @@ fn a_crash_replays_store_state_and_the_chain_keeps_chaining() {
     assert_eq!(report.legacy, 0);
     assert_eq!(report.broken_at, None);
     assert_eq!(report.checked, 2);
+}
+
+#[test]
+fn repeated_verification_preserves_history_and_uses_latest_result_on_reopen() {
+    use aor::fs::FsArtifacts;
+    use aor::{ArtifactSink, EvidenceRef};
+
+    let fixture = Fixture::new();
+    let db = fixture.root.join("agentops.db");
+    let root = fixture.root.join("artifacts");
+    let open = || {
+        Runtime::new(
+            Box::new(SqliteStore::open(&db).unwrap()),
+            Box::new(FsArtifacts::new(&root)),
+        )
+    };
+    let sink = FsArtifacts::new(&root);
+    let run = |result: &str| {
+        let mut event = verify_event();
+        event.detail["result"] = json!(result);
+        let finding = open()
+            .dispatch(&event)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.verification_id.is_some())
+            .unwrap();
+        (finding.verification_id.unwrap(), finding.evidence.unwrap())
+    };
+    let first = run("pass");
+    let latest = run("fail");
+    assert_ne!(first.1.artifact, latest.1.artifact);
+    let records = open().store().records(Some("verify"), 10).unwrap();
+    assert_eq!(records.len(), 2);
+    for ((id, reference), record) in [&latest, &first].into_iter().zip(records) {
+        let bytes = sink.read(&reference.artifact).unwrap();
+        let digest = aor::sha256_hex(&bytes);
+        assert_eq!(id, &format!("verify-{digest}"));
+        assert_eq!(reference.sha256.as_ref(), Some(&digest));
+        assert_eq!(record.artifact.as_ref(), Some(&reference.artifact));
+        assert!(record.summary.contains(&digest));
+        let index = format!("verify/ids/{id}.json");
+        let indexed: EvidenceRef = serde_json::from_slice(&sink.read(&index).unwrap()).unwrap();
+        assert_eq!(&indexed, reference);
+        assert!(sink.write(&index, b"{}").is_err());
+        assert!(sink.write(&reference.artifact, b"{}").is_err());
+        assert!(sink.write(&reference.artifact, &bytes).is_ok());
+    }
+    let close = |id: Option<&str>, expected: &str| {
+        let event = Event::new(
+            EventKind::Close,
+            json!({"todo_id":"crash-task","verification_id":id}),
+        );
+        let findings = open().dispatch(&event).unwrap();
+        assert!(
+            findings.iter().any(|f| f.code.as_deref() == Some(expected)),
+            "{findings:?}"
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)),
+            expected == aor_close::codes::VERIFIED
+        );
+    };
+    fs::remove_file(root.join(format!("verify/ids/{}.json", first.0))).unwrap();
+    close(Some(&first.0), aor_close::codes::VERIFIED);
+    close(Some(&latest.0), aor_close::codes::VERIFICATION_NOT_PASSING);
+    close(None, aor_close::codes::VERIFICATION_NOT_PASSING);
+    // A missing latest object must not resurrect an older passing result.
+    fs::remove_file(root.join(&latest.1.artifact)).unwrap();
+    close(None, aor_close::codes::EVIDENCE_MISSING);
+    let fake = format!("verify-{}", "0".repeat(64));
+    sink.write(
+        &format!("verify/ids/{fake}.json"),
+        &serde_json::to_vec(&first.1).unwrap(),
+    )
+    .unwrap();
+    close(Some(&fake), aor_runtime::codes::VERIFICATION_NOT_FOUND);
 }

@@ -71,7 +71,7 @@ pub struct Runtime {
 }
 
 struct Ctx<'a> {
-    governance: &'a aor::GovernanceConfig,
+    governor: &'a aor::RuleGovernor<'a>,
     store: &'a dyn Store,
     artifacts: &'a dyn ArtifactSink,
     emitted: Vec<Record>,
@@ -79,7 +79,7 @@ struct Ctx<'a> {
 
 impl GateContext for Ctx<'_> {
     fn governor(&self) -> aor::RuleGovernor<'_> {
-        aor::RuleGovernor::with_config(self.store, self.governance.clone())
+        self.governor.clone()
     }
     fn store(&self) -> &dyn Store {
         self.store
@@ -132,7 +132,11 @@ impl Runtime {
         let trace_id = aor::trace_id_from_detail(&event.detail);
         let mut effective_event;
         let mut findings = Vec::new();
-        if self.explicit_rules(event, &mut findings).is_err() {
+        let mut governor = self.governor();
+        if self
+            .explicit_rules(event, &mut governor, &mut findings)
+            .is_err()
+        {
             findings.push(Finding::coded(
                 "runtime",
                 Severity::Warn,
@@ -140,6 +144,7 @@ impl Runtime {
                 "could not apply trajectory signal or feedback",
             ));
         }
+        let mut unresolved_close = false;
         let dispatch_event = if event.kind == EventKind::Close {
             match self.resolve_close_evidence(&event.detail)? {
                 CloseResolution::PassThrough => event,
@@ -155,6 +160,7 @@ impl Runtime {
                     &effective_event
                 }
                 CloseResolution::Warning(finding) => {
+                    unresolved_close = true;
                     findings.push(finding);
                     event
                 }
@@ -163,8 +169,12 @@ impl Runtime {
             event
         };
         for gate in &self.gates {
+            // A conflicting explicit reference cannot also produce a verified close.
+            if unresolved_close && gate.descriptor().name == aor_close::DESCRIPTOR.name {
+                continue;
+            }
             let mut ctx = Ctx {
-                governance: &self.governance,
+                governor: &governor,
                 store: &*self.store,
                 artifacts: &*self.artifacts,
                 emitted: Vec::new(),
@@ -248,39 +258,40 @@ impl Runtime {
             .map(str::trim)
             .filter(|h| !h.is_empty());
 
-        // Deduplicate by artifact path keeping the newest record so a re-run
-        // for the same (task, head_sha) resolves cleanly to its latest record,
-        // while distinct HEADs for the same task are reported as ambiguous.
-        let mut seen_artifacts = BTreeSet::new();
-        let mut candidates: Vec<(EvidenceRef, VerificationEvidence)> = Vec::new();
+        // Newest first. Select by task and HEAD before reading the object:
+        // missing or damaged evidence must never revive an older pass.
+        let mut seen_heads = BTreeSet::new();
+        let mut candidates = Vec::new();
         for record in self.store.records(Some("verify"), usize::MAX)? {
-            let Some(artifact) = record.artifact.as_deref() else {
-                continue;
+            let Some(run) = StoredVerification::parse(record) else {
+                return Ok(CloseResolution::Warning(Finding::coded(
+                    "runtime",
+                    Severity::Warn,
+                    codes::VERIFICATION_CONFLICT,
+                    "invalid verification record; specify verification_id",
+                )));
             };
-            let Some(digest) = parse_verify_digest_from_summary(&record.summary) else {
-                continue;
-            };
-            if !seen_artifacts.insert(artifact.to_string()) {
-                continue;
-            }
-            let Ok(bytes) = self.artifacts.read(artifact) else {
-                continue;
-            };
-            let Ok(evidence) = serde_json::from_slice::<VerificationEvidence>(&bytes) else {
-                continue;
-            };
-            if evidence.task != todo_id {
-                continue;
-            }
-            if let Some(head) = head_filter {
-                if !evidence.head_sha.eq_ignore_ascii_case(head) {
-                    continue;
+            let (task, head) = match run.subject {
+                Some(subject) => subject,
+                None => {
+                    // Legacy summaries have no task or full HEAD.
+                    let Some(bytes) = self.artifacts.read_optional(&run.artifact)? else {
+                        continue;
+                    };
+                    let Ok(evidence) = serde_json::from_slice::<VerificationEvidence>(&bytes)
+                    else {
+                        continue;
+                    };
+                    (evidence.task, evidence.head_sha)
                 }
+            };
+            if task != todo_id
+                || head_filter.is_some_and(|h| !h.eq_ignore_ascii_case(&head))
+                || !seen_heads.insert(head.to_ascii_lowercase())
+            {
+                continue;
             }
-            candidates.push((
-                EvidenceRef::new(artifact.to_string(), Some(digest.to_string())),
-                evidence,
-            ));
+            candidates.push((EvidenceRef::new(run.artifact, Some(run.digest)), head));
         }
 
         match candidates.len() {
@@ -289,10 +300,10 @@ impl Runtime {
             _ => {
                 let ids: Vec<String> = candidates
                     .iter()
-                    .filter_map(|(r, e)| {
-                        r.sha256.as_deref().map(|d| {
-                            format!("{} (head {})", verification_id_for_digest(d), e.head_sha)
-                        })
+                    .filter_map(|(r, head)| {
+                        r.sha256
+                            .as_deref()
+                            .map(|d| format!("{} (head {head})", verification_id_for_digest(d)))
                     })
                     .collect();
                 Ok(CloseResolution::Warning(Finding::coded(
@@ -309,7 +320,11 @@ impl Runtime {
     }
 
     fn resolve_verification_id(&self, id: &str) -> Result<CloseResolution> {
-        if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+        let key = id.strip_prefix("verify-").unwrap_or(id);
+        let legacy = id.starts_with("verify-")
+            && key.len() == 16
+            && key.bytes().all(|b| b.is_ascii_hexdigit());
+        if !legacy && !aor::is_sha256_hex(key) {
             return Ok(CloseResolution::Warning(Finding::coded(
                 "runtime",
                 Severity::Warn,
@@ -317,28 +332,17 @@ impl Runtime {
                 format!("invalid verification_id: {id}"),
             )));
         }
+        let key = key.to_ascii_lowercase();
         let mut seen = BTreeSet::new();
         let mut matches = Vec::new();
         for record in self.store.records(Some("verify"), usize::MAX)? {
-            let Some(artifact) = record.artifact.as_deref() else {
+            let Some(run) = StoredVerification::parse(record) else {
                 continue;
             };
-            let Some(digest) = parse_verify_digest_from_summary(&record.summary) else {
-                continue;
-            };
-            let short_id = verification_id_for_digest(digest);
-            let full_id = format!("verify-{}", digest.to_ascii_lowercase());
-            if id == short_id
-                || id.eq_ignore_ascii_case(&full_id)
-                || id.eq_ignore_ascii_case(digest)
+            if run.digest.starts_with(&key)
+                && seen.insert((run.artifact.clone(), run.digest.clone()))
             {
-                let key = (artifact.to_string(), digest.to_ascii_lowercase());
-                if seen.insert(key) {
-                    matches.push(EvidenceRef::new(
-                        artifact.to_string(),
-                        Some(digest.to_string()),
-                    ));
-                }
+                matches.push(EvidenceRef::new(run.artifact, Some(run.digest)));
             }
         }
         match matches.len() {
@@ -353,14 +357,23 @@ impl Runtime {
             }
             _ => {}
         }
-        // Fallback: consult the persisted `verify/ids/<id>.json` handle directly
-        // in case the store ledger does not carry the record.
-        if let Ok(bytes) = self.artifacts.read(&format!("verify/ids/{id}.json")) {
-            if let Ok(reference) = serde_json::from_slice::<EvidenceRef>(&bytes) {
-                if !reference.artifact.trim().is_empty()
-                    && reference.sha256.as_deref().is_some_and(aor::is_sha256_hex)
-                {
-                    return Ok(CloseResolution::Resolved(reference));
+        // New indexes are derived data. Only old short handles can refer
+        // to pre-upgrade files without a surviving ledger record.
+        if legacy {
+            if let Some(bytes) = self
+                .artifacts
+                .read_optional(&format!("verify/ids/verify-{key}.json"))?
+            {
+                if let Ok(reference) = serde_json::from_slice::<EvidenceRef>(&bytes) {
+                    if reference.artifact.starts_with("verify/")
+                        && !reference.artifact.starts_with("verify/objects/")
+                        && reference.sha256.as_deref().is_some_and(|digest| {
+                            aor::is_sha256_hex(digest)
+                                && digest.to_ascii_lowercase().starts_with(&key)
+                        })
+                    {
+                        return Ok(CloseResolution::Resolved(reference));
+                    }
                 }
             }
         }
@@ -378,7 +391,8 @@ impl Runtime {
         self.store
             .append_observation("sweep", &serde_json::Value::Null, aor::now_ms())?;
         let mut findings = Vec::new();
-        if self.governor().sweep_stale_rules(aor::now_ms()).is_err() {
+        let governor = self.governor();
+        if governor.sweep_stale_rules(aor::now_ms()).is_err() {
             findings.push(Finding::coded(
                 "runtime",
                 Severity::Warn,
@@ -388,7 +402,7 @@ impl Runtime {
         }
         for gate in &self.gates {
             let mut ctx = Ctx {
-                governance: &self.governance,
+                governor: &governor,
                 store: &*self.store,
                 artifacts: &*self.artifacts,
                 emitted: Vec::new(),
@@ -439,11 +453,38 @@ impl Runtime {
     }
 }
 
-/// Parse a canonical 64-character hex sha256 from a verify record summary.
-fn parse_verify_digest_from_summary(summary: &str) -> Option<&str> {
-    let (_, rest) = summary.rsplit_once(" sha256 ")?;
-    let candidate = rest.split_whitespace().next()?;
-    aor::is_sha256_hex(candidate).then_some(candidate)
+struct StoredVerification {
+    artifact: String,
+    digest: String,
+    subject: Option<(String, String)>,
+}
+
+impl StoredVerification {
+    fn parse(record: Record) -> Option<Self> {
+        let artifact = record.artifact?;
+        let (digest, subject) = if record.summary.starts_with('{') {
+            let Ok(binding) = serde_json::from_str::<aor::VerificationBinding>(&record.summary)
+            else {
+                return None;
+            };
+            (binding.sha256, Some((binding.task, binding.head_sha)))
+        } else {
+            // 0.5.0 stored a human-readable summary and a mutable path.
+            let (_, digest) = record.summary.rsplit_once(" sha256 ")?;
+            (digest.to_owned(), None)
+        };
+        if !aor::is_sha256_hex(&digest)
+            || (artifact.starts_with("verify/objects/")
+                && artifact != format!("verify/objects/{digest}.json"))
+        {
+            return None;
+        }
+        Some(Self {
+            artifact,
+            digest: digest.to_ascii_lowercase(),
+            subject,
+        })
+    }
 }
 
 /// Extract an explicit canonical evidence reference from a close detail object
@@ -827,6 +868,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_short_id_and_summary_remain_readable() {
+        let (rt, store) = rt();
+        let bytes =
+            br#"{"task":"old","head_sha":"abcdef1","command":"check","result":"pass","ts_ms":1}"#;
+        let artifact = rt
+            .artifacts
+            .write("verify/old-abcdef1.json", bytes)
+            .unwrap();
+        let digest = aor::sha256_hex(bytes);
+        let id = format!("verify-{}", &digest[..16]);
+        let reference = EvidenceRef::new(&artifact, Some(digest.clone()));
+        rt.artifacts
+            .write(
+                &format!("verify/ids/{id}.json"),
+                &serde_json::to_vec(&reference).unwrap(),
+            )
+            .unwrap();
+        let close = |handle: Option<&str>| {
+            let event = Event::new(
+                EventKind::Close,
+                serde_json::json!({"todo_id":"old","verification_id":handle}),
+            );
+            assert!(rt
+                .dispatch(&event)
+                .unwrap()
+                .iter()
+                .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)));
+        };
+        close(Some(&id));
+        store
+            .append_record(&Record {
+                id: 0,
+                ts_ms: 1,
+                gate: "verify".into(),
+                channel: None,
+                severity: Severity::Info,
+                summary: format!("evidence bound to HEAD abcdef1 sha256 {digest}"),
+                artifact: Some(artifact),
+                trace_id: None,
+            })
+            .unwrap();
+        close(Some(&id));
+        close(None);
+    }
+
+    #[test]
     fn close_warns_on_ambiguous_missing_and_conflicting_verification_id() {
         let (rt, _store) = rt();
         let v1 = rt
@@ -941,6 +1028,10 @@ mod tests {
         assert!(conflict
             .iter()
             .any(|f| f.code.as_deref() == Some(codes::VERIFICATION_CONFLICT)));
+
+        assert!(!conflict
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED)));
 
         // Matching verification_id + explicit evidence succeeds.
         let matching = rt

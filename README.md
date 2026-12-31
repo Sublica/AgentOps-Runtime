@@ -56,7 +56,7 @@ cargo run -p aor-runtime --example sdk
 It selects one gate and then dispatches through the assembled runtime using
 in-memory fixtures, not durable production storage.
 
-## Runtime rules in 0.5.0
+## Runtime rules in 0.5.1
 
 Only the defense gate can produce a refusal. Workflow issues, missing evidence,
 lease conflicts and runtime rules produce information or warnings. A human
@@ -87,6 +87,8 @@ By default, a threshold crossing issues guidance, a second strike requests
 an auxiliary review, and a further failure or disputed review requests a human
 decision. Rules can request review on the first strike. Adaptive rules begin
 in trial and retire on a single human override. Pinned rules stay enabled.
+Only a live rule matching the tool signal takes over repeated-call checks.
+Retired, suppressed and idle-only rules leave the static threshold in effect.
 See [integration modes](docs/integration-modes.md) for feedback and transfer.
 
 ## Gates
@@ -111,7 +113,7 @@ and `aor-close` bind claims to artifact bytes and report findings with
 stable, machine-readable codes (`handoff.*`, `verify.*`, `close.*`).
 Evidence gaps yield `Warn`. The host owns execution.
 
-The 0.5.0 defense gate uses [`aor-defense-core` 0.1.1](crates/aor-defense-core/README.md).
+The 0.5.1 defense gate uses [`aor-defense-core` 0.1.1](crates/aor-defense-core/README.md).
 Hosts can use the [defense API](docs/defense-api.md) without linking the
 runtime or its SQLite adapter.
 
@@ -123,16 +125,25 @@ When credential markers are present, the runtime logs the observation digest
 and verification evidence replaces sensitive commands with their digest.
 Hosts must still keep credentials out of identifiers and metadata.
 
-`aor-verify` writes `verify/<task>-<lowercase head_sha>.json` when both
+`aor-verify` writes `verify/objects/<sha256>.json` when both
 `head_sha` and `result` are present. A half-declared binding, an
 invalid HEAD or an empty result produces a `Warn` finding and no artifact.
 
-A close request must carry the verification artifact and its digest:
+The verification ID is `verify-<sha256>` with the full digest of the stored bytes.
+The verify record pairs the artifact path with a JSON summary containing
+`task`, `head_sha` and `sha256`. Repeated checks preserve prior evidence.
+The runtime resolves IDs from the ledger even if the ID index is lost.
+Legacy short IDs still resolve when unambiguous.
+
+Pass `verification_id` to close a specific run. With only `todo_id`, the
+runtime selects the newest record for that task on a single HEAD. Specify
+`head_sha` or an ID when multiple HEADs match. A host can also supply the
+artifact and digest directly.
 
 ```json
 {
   "todo_id": "task-1",
-  "verify_artifact": "verify/task-1-0123456789abcdef.json",
+  "verify_artifact": "verify/objects/<sha256>.json",
   "verify_sha256": "<sha256 hex of the artifact bytes>",
   "head_sha": "0123456789abcdef"
 }

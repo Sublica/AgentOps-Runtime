@@ -90,13 +90,13 @@ impl Gate for WaitGate {
         }
         if signal.idle_ms.is_some() {
             signal.kind = aor::TrajectorySignalKind::IdleSilence;
-            dynamic |= governor.observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
+            governor.observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
         }
         if dynamic {
             return Ok(findings);
         }
         let Some(tool) = event.detail.get("tool").and_then(|t| t.as_str()) else {
-            return Ok(Vec::new());
+            return Ok(findings);
         };
         let args = event.detail.get("args").cloned().unwrap_or_default();
         let mut hasher = DefaultHasher::new();
@@ -106,7 +106,7 @@ impl Gate for WaitGate {
         let fired =
             Threshold::new(LIMIT, WINDOW_MS, COOLDOWN_MS).hit(ctx.store(), &key, event.ts_ms)?;
         if !fired {
-            return Ok(Vec::new());
+            return Ok(findings);
         }
         let n = ctx
             .store()
@@ -124,7 +124,8 @@ impl Gate for WaitGate {
             artifact: None,
             trace_id: None,
         });
-        Ok(vec![Finding::new(DESCRIPTOR.name, Severity::Warn, message)])
+        findings.push(Finding::new(DESCRIPTOR.name, Severity::Warn, message));
+        Ok(findings)
     }
 }
 

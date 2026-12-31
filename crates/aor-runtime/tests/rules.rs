@@ -395,13 +395,8 @@ fn gate_signals_feedback_and_explicit_creation_are_routed_once() {
         dispatch(&rt, EventKind::Dispatch, json!({"schema_created":true})).len(),
         1
     );
-    for _ in 0..6 {
-        assert!(rt
-            .observe_tool("poll", json!({}))
-            .unwrap()
-            .iter()
-            .all(|f| f.gate != "wait"));
-    }
+    // Idle rules do not own the repeated-tool signal.
+    assert_static_wait(&rt, json!({"tool":"poll", "idle_ms":100}), true);
     let failure = |f: &str| {
         dispatch(
             &rt,
@@ -520,4 +515,51 @@ fn independent_connections_serialize_observations_and_override() {
     assert_eq!(r.lifecycle, RuleLifecycle::Retired);
     assert_eq!(r.metrics.human_overrides, 1);
     assert_eq!(r.metrics.eval_count, 40);
+}
+
+fn assert_static_wait(rt: &Runtime, detail: Value, expected: bool) {
+    for n in 1..=5 {
+        let findings = rt
+            .dispatch(&Event::new(EventKind::ToolCall, detail.clone()))
+            .unwrap();
+        assert!(!Verdict::of(&findings).refused());
+        let warned = findings
+            .iter()
+            .any(|f| f.gate == "wait" && f.message.contains("5x/10min"));
+        assert_eq!(warned, expected && n == 5, "call {n}: {findings:?}");
+    }
+}
+
+#[test]
+fn only_live_matching_tool_rules_take_over_static_wait() {
+    for explicit in [false, true] {
+        let rt = memory();
+        let mut spec = rule("poll", "tool_executed");
+        spec["matcher"] = json!({"tool_names":["poll"]});
+        spec["threshold"] = json!({"min_hits":10});
+        load(&rt, vec![spec]);
+        let mut detail = json!({"tool":"poll"});
+        if explicit {
+            detail["trajectory_signal"] = json!({"kind":"tool_executed","subject":"poll"});
+        }
+        assert_static_wait(&rt, detail.clone(), false);
+        assert_static_wait(&rt, json!({"tool":"read"}), true);
+        rt.record_human_override("", "poll").unwrap();
+        assert_eq!(
+            entry(&rt, "poll").deactivation_reason,
+            Some(DeactivationReason::HumanOverride)
+        );
+        assert_static_wait(&rt, detail, true);
+    }
+}
+
+#[test]
+fn wait_rule_expiring_on_first_call_does_not_skip_that_call() {
+    let rt = memory().with_governance(GovernanceConfig {
+        stale_window_ms: 0,
+        ..Default::default()
+    });
+    load(&rt, vec![rule("poll", "tool_executed")]);
+    assert_static_wait(&rt, json!({"tool":"poll"}), true);
+    assert_eq!(entry(&rt, "poll").lifecycle, RuleLifecycle::Suppressed);
 }

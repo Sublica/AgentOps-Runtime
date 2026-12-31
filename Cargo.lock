@@ -4,17 +4,18 @@ version = 4
 
 [[package]]
 name = "aor"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "toml",
 ]
 
 [[package]]
 name = "aor-close"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde_json",
@@ -22,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "aor-decision"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde",
@@ -32,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aor-defense"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "aor-defense-core",
@@ -52,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aor-dispatch"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde_json",
@@ -60,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "aor-handoff"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde",
@@ -69,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "aor-migrate"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "rusqlite",
@@ -80,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "aor-payload"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde_json",
@@ -88,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "aor-resource"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde",
@@ -98,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "aor-runtime"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "aor-close",
@@ -119,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "aor-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "rusqlite",
@@ -130,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "aor-verify"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde",
@@ -139,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aor-wait"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aor",
  "serde_json",

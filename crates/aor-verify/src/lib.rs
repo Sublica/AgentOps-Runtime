@@ -18,7 +18,7 @@
 //!   (`"pass"`, `"fail"`, ...); drives session resolution and failure signals.
 //!
 //! When both `head_sha` and `result` are present, a [`VerifyEvidence`]
-//! artifact is written as `verify/<task>-<lowercase head_sha>.json` and a [`Record`]
+//! artifact is written as `verify/objects/<sha256>.json` and a [`Record`]
 //! carrying the artifact id is emitted — the evidence an outbound-boundary
 //! checker consumes at the outbound-boundary channel and a close request
 //! binds by artifact id plus [`VerifyEvidence::digest`].
@@ -433,14 +433,9 @@ impl Gate for VerifyGate {
                     };
                     let encoded = evidence.to_json()?;
                     let digest = aor::sha256_hex(encoded.as_bytes());
-                    let artifact = ctx.artifacts().write(
-                        &format!(
-                            "verify/{}-{}.json",
-                            safe_component(task),
-                            head_sha.to_ascii_lowercase()
-                        ),
-                        encoded.as_bytes(),
-                    )?;
+                    let artifact = ctx
+                        .artifacts()
+                        .write(&format!("verify/objects/{digest}.json"), encoded.as_bytes())?;
                     let verification_id = verification_id_for_digest(&digest);
                     let evidence_ref = EvidenceRef::new(artifact.clone(), Some(digest.clone()));
                     let ref_bytes = serde_json::to_vec(&evidence_ref)
@@ -454,7 +449,14 @@ impl Gate for VerifyGate {
                         gate: DESCRIPTOR.name.to_string(),
                         channel: None,
                         severity: Severity::Info,
-                        summary: format!("evidence bound to HEAD {sha8} sha256 {digest}"),
+                        summary: serde_json::to_string(&aor::VerificationBinding {
+                            task: evidence.task,
+                            head_sha: evidence.head_sha,
+                            sha256: digest,
+                        })
+                        .map_err(|e| {
+                            aor::Error::msg(format!("encode verification binding: {e}"))
+                        })?,
                         artifact: Some(artifact.clone()),
                         trace_id: None,
                     });
@@ -522,27 +524,6 @@ impl Gate for VerifyGate {
 fn valid_head_sha(value: &str) -> bool {
     let value = value.trim();
     (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Keep an artifact name inside its `verify/` namespace. Hosts own the
-/// task vocabulary, so path separators and control characters are folded
-/// to `_` instead of escaping or nesting the sink path.
-fn safe_component(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() {
-        "default".to_string()
-    } else {
-        sanitized
-    }
 }
 
 #[cfg(test)]
@@ -760,7 +741,6 @@ mod tests {
         assert!(rec.summary.contains("abcdef12"));
 
         let id = rec.artifact.clone().expect("artifact id");
-        assert_eq!(id, "verify/t1-abcdef1234567890.json");
         let bytes = ctx.artifacts.read(&id).unwrap();
         let parsed: VerifyEvidence = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.task, "t1");
@@ -771,6 +751,7 @@ mod tests {
         // The digest a close request declares covers exactly these bytes.
         let expected_digest = parsed.digest().unwrap();
         assert_eq!(aor::sha256_hex(&bytes), expected_digest);
+        assert_eq!(id, format!("verify/objects/{expected_digest}.json"));
         // Record summary retains the full digest for unambiguous resolution.
         assert!(rec.summary.contains(&expected_digest));
         // Finding carries the full EvidenceRef and opaque verification_id.
@@ -806,9 +787,17 @@ mod tests {
         let f = gate.observe(&e, &mut ctx).unwrap();
         assert_eq!(f[0].message, "targeted verification");
         assert_eq!(ctx.emitted.len(), 1);
+        let artifact = ctx.emitted[0].artifact.as_deref().unwrap();
+        let bytes = ctx.artifacts.read(artifact).unwrap();
         assert_eq!(
-            ctx.emitted[0].artifact.as_deref(),
-            Some("verify/default-deadbeef00.json")
+            artifact,
+            format!("verify/objects/{}.json", aor::sha256_hex(&bytes))
+        );
+        assert_eq!(
+            serde_json::from_slice::<VerifyEvidence>(&bytes)
+                .unwrap()
+                .task,
+            "default"
         );
     }
 
@@ -885,8 +874,11 @@ mod tests {
         );
         gate.observe(&e, &mut ctx).unwrap();
         let artifact = ctx.emitted[0].artifact.as_deref().unwrap();
-        assert_eq!(artifact, "verify/.._.._escape-abcdef1.json");
-        assert!(ctx.artifacts.read(artifact).is_ok());
+        let bytes = ctx.artifacts.read(artifact).unwrap();
+        assert_eq!(
+            artifact,
+            format!("verify/objects/{}.json", aor::sha256_hex(&bytes))
+        );
     }
 
     #[test]

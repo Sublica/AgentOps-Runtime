@@ -111,7 +111,12 @@ impl Runtime {
         }
         Ok(None)
     }
-    pub(super) fn explicit_rules(&self, event: &Event, findings: &mut Vec<Finding>) -> Result<()> {
+    pub(super) fn explicit_rules(
+        &self,
+        event: &Event,
+        governor: &mut RuleGovernor<'_>,
+        findings: &mut Vec<Finding>,
+    ) -> Result<()> {
         let d = &event.detail;
         let trace = aor::trace_id_from_detail(d);
         let scope = d
@@ -162,7 +167,8 @@ impl Runtime {
                 signal.ts_ms = event.ts_ms
             }
             findings.extend(
-                self.observe_signal(&signal)?
+                governor
+                    .observe_explicit(&signal)?
                     .into_iter()
                     .map(|d| d.into_finding("runtime")),
             );

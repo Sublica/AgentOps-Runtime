@@ -176,13 +176,22 @@ fn sidecar_and_cli_share_configured_database_and_data_root_artifacts() {
     let replies = fixture.serve(&format!("{event}\n"));
     assert_eq!(result(&replies[0], json!(1))["verdict"], "allow");
     assert!(fixture.root.join("nested/ledger.db").is_file());
-    assert!(fixture
-        .root
-        .join("artifacts/verify/shared-0123456789abcdef.json")
-        .is_file());
+    let artifact = result(&replies[0], json!(1))["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "verify.evidence_bound")
+        .unwrap()["artifact"]
+        .as_str()
+        .unwrap();
+    let bytes = fs::read(fixture.root.join("artifacts").join(artifact)).unwrap();
+    assert_eq!(
+        artifact,
+        format!("verify/objects/{}.json", sha256_hex(&bytes))
+    );
     let records = fixture.invoke(&["records", "--gate", "verify"], "");
     assert!(records.status.success());
-    assert!(String::from_utf8_lossy(&records.stdout).contains("shared-0123456789abcdef.json"));
+    assert!(String::from_utf8_lossy(&records.stdout).contains(artifact));
     assert!(!fixture.root.join("agentops.db").exists());
 }
 
@@ -371,7 +380,10 @@ fn verify_to_close_round_trip_via_cli_and_sidecar() {
     assert!(verification_id.starts_with("verify-"));
     assert_eq!(
         bound["evidence"]["artifact"],
-        "verify/task-e2e-0123456789abcdef.json"
+        format!(
+            "verify/objects/{}.json",
+            bound["evidence"]["sha256"].as_str().unwrap()
+        )
     );
     assert_eq!(
         bound["evidence"]["sha256"]
@@ -556,7 +568,12 @@ fn stdio_survives_bad_requests_and_persists_records_across_processes() {
     assert!(records[0]["id"].as_i64().expect("durable record ID") > 0);
     assert_eq!(
         records[0]["artifact"],
-        "verify/synthetic-task-0123456789abcdef.json"
+        observed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["code"] == "verify.evidence_bound")
+            .unwrap()["artifact"]
     );
     let swept = result(&replies[4], json!(true));
     assert!(swept["findings"].is_array());

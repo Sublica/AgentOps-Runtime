@@ -441,11 +441,15 @@ impl Store for SqliteStore {
         detail: &serde_json::Value,
         ts_ms: u64,
     ) -> aor::Result<i64> {
-        let conn = self.lock()?;
         let detail = serde_json::to_string(detail).map_err(err)?;
+        // Reserve the writer before reading the head, including across processes.
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
         // An empty table and a real query error must not look alike: a
         // swallowed error would silently re-anchor the hash chain.
-        let prev: String = conn
+        let prev: String = tx
             .query_row(
                 "SELECT COALESCE(hash, '') FROM observations ORDER BY id DESC LIMIT 1",
                 [],
@@ -455,13 +459,15 @@ impl Store for SqliteStore {
             .map_err(err)?
             .unwrap_or_default();
         let hash = chain_hash(&prev, ts_ms, kind, &detail);
-        conn.execute(
+        tx.execute(
             "INSERT INTO observations(ts_ms, kind, detail, prev, hash)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![i64::try_from(ts_ms).map_err(err)?, kind, detail, prev, hash],
         )
         .map_err(err)?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(err)?;
+        Ok(id)
     }
 
     fn counter_hit(&self, key: &str, ts_ms: u64) -> aor::Result<()> {
@@ -1035,6 +1041,32 @@ mod chain_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(dir.path().join("c.db")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn independent_connections_append_one_continuous_chain() {
+        let (dir, reader) = db();
+        let writers: Vec<_> = (0..4)
+            .map(|_| SqliteStore::open(dir.path().join("c.db")).unwrap())
+            .collect();
+        let start = std::sync::Barrier::new(writers.len());
+        std::thread::scope(|scope| {
+            for (writer, store) in writers.iter().enumerate() {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..32 {
+                        store
+                            .append_observation("tool", &serde_json::json!({"writer":writer}), i)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let report = reader.verify_chain().unwrap();
+        assert_eq!(report.broken_at, None);
+        assert_eq!(report.checked, 128);
+        assert_eq!(report.legacy, 0);
     }
 
     #[test]

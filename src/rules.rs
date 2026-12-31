@@ -491,12 +491,6 @@ pub trait RuleStorage {
 pub type RuleOperation<'a> = Box<dyn FnOnce(&mut dyn RuleStorage) -> Result<()> + 'a>;
 
 impl RuntimeRuleRecord {
-    fn is_wait_rule(&self) -> bool {
-        matches!(
-            self.spec.signal,
-            TrajectorySignalKind::ToolExecuted | TrajectorySignalKind::IdleSilence
-        )
-    }
     fn deactivate(&mut self, reason: DeactivationReason) {
         if self.lifecycle == RuleLifecycle::Pinned || self.lifecycle == RuleLifecycle::Retired {
             return;
@@ -696,7 +690,9 @@ pub(crate) fn transaction<T>(
     output.ok_or_else(|| Error::msg("store did not execute rule operation"))
 }
 
+#[derive(Clone)]
 pub struct RuleGovernor<'a> {
+    explicit_match: Option<TrajectorySignalKind>,
     store: &'a dyn Store,
     config: GovernanceConfig,
 }
@@ -705,7 +701,11 @@ impl<'a> RuleGovernor<'a> {
         Self::with_config(store, GovernanceConfig::default())
     }
     pub fn with_config(store: &'a dyn Store, config: GovernanceConfig) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            explicit_match: None,
+        }
     }
     pub fn list_rules(&self, scope: Option<&str>) -> Result<Vec<RuntimeRuleRecord>> {
         self.store.runtime_rules(scope)
@@ -771,26 +771,37 @@ impl<'a> RuleGovernor<'a> {
     pub fn observe_signal(&self, signal: &TrajectorySignal) -> Result<Vec<RuntimeDirective>> {
         self.evaluate(signal).map(|(_, directives)| directives)
     }
+    /// Keep the actual match from this dispatch so gates need no second
+    /// rule snapshot when skipping an already evaluated signal.
+    pub fn observe_explicit(&mut self, signal: &TrajectorySignal) -> Result<Vec<RuntimeDirective>> {
+        let (matched, directives) = self.evaluate(signal)?;
+        self.explicit_match = matched.then_some(signal.kind);
+        Ok(directives)
+    }
     fn evaluate(&self, signal: &TrajectorySignal) -> Result<(bool, Vec<RuntimeDirective>)> {
         let mut s = signal.clone();
         s.redact();
         transaction(self.store, |db| {
             let mut output = Vec::new();
             let rules = db.rules(Some(&s.workspace_scope))?;
-            let dynamic_wait = rules.iter().any(RuntimeRuleRecord::is_wait_rule);
+            let mut matched = false;
             db.append_signal(&s)?;
             let mut states = db.strikes(&s.workspace_scope, &s.session_key)?;
             for mut r in rules {
                 if r.expire(s.ts_ms, &self.config) {
                     db.put_rule(&r)?;
                 }
-                if !r.lifecycle.is_active_for_eval() || r.spec.signal != s.kind {
+                if !r.lifecycle.is_active_for_eval()
+                    || r.deactivation_reason.is_some()
+                    || r.spec.signal != s.kind
+                {
                     continue;
                 }
                 let start = Instant::now();
                 let m = &mut r.metrics;
                 m.observations = m.observations.saturating_add(1);
                 if s.matches(&r.spec.matcher) {
+                    matched = true;
                     r.last_seen_ms = r.last_seen_ms.max(s.ts_ms);
                     let mut state = match states
                         .iter()
@@ -822,7 +833,7 @@ impl<'a> RuleGovernor<'a> {
                 r.promote(&self.config);
                 db.put_rule(&r)?;
             }
-            Ok((dynamic_wait, output))
+            Ok((matched, output))
         })
     }
 
@@ -842,10 +853,7 @@ impl<'a> RuleGovernor<'a> {
             if serde_json::from_value::<TrajectorySignalKind>(kind.clone())
                 .is_ok_and(|k| k == signal.kind)
             {
-                return Ok(self
-                    .list_rules(Some(&signal.workspace_scope))?
-                    .iter()
-                    .any(RuntimeRuleRecord::is_wait_rule));
+                return Ok(self.explicit_match == Some(signal.kind));
             }
         }
         let (dynamic, actions) = self.evaluate(signal)?;
