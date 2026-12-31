@@ -56,6 +56,39 @@ cargo run -p aor-runtime --example sdk
 It selects one gate and then dispatches through the assembled runtime using
 in-memory fixtures, not durable production storage.
 
+## Runtime rules in 0.5.0
+
+Only the defense gate can produce a refusal. Workflow issues, missing evidence,
+lease conflicts and runtime rules produce information or warnings. A human
+decision request carries `directive.host_target_state = "suspended"`. The host
+decides how to pause the session.
+
+Load a JSON rule set or a TOML document like this one with
+`aor rules load <path>`. The CLI reads the file once and updates SQLite.
+Use `aor rules list` to inspect lifecycle and effectiveness metrics.
+
+```toml
+[[rules]]
+id = "poll"
+title = "Repeated status checks"
+signal = "tool_executed"
+[rules.matcher]
+tool_names = ["status"]
+[rules.threshold]
+min_hits = 3
+window_turns = 5
+cooldown_turns = 1
+[rules.action]
+kind = "emit_advisory"
+template = "{{subject}} ran {{hits}} times. Wait for completion."
+```
+
+By default, a threshold crossing issues guidance, a second strike requests
+an auxiliary review, and a further failure or disputed review requests a human
+decision. Rules can request review on the first strike. Adaptive rules begin
+in trial and retire on a single human override. Pinned rules stay enabled.
+See [integration modes](docs/integration-modes.md) for feedback and transfer.
+
 ## Gates
 
 | gate | crate | mechanism |
@@ -76,10 +109,9 @@ Durable evidence is an artifact plus its sha256. A reference without a
 digest cannot prove what it points at, so `aor-handoff`, `aor-verify`
 and `aor-close` bind claims to artifact bytes and report findings with
 stable, machine-readable codes (`handoff.*`, `verify.*`, `close.*`).
-Gates still emit findings only: `High` folds to `Verdict::Refuse` and
-the host channel that owns the action decides whether to fail closed.
+Evidence gaps yield `Warn`. The host owns execution.
 
-The 0.4.0 gate uses [`aor-defense-core` 0.1.0](crates/aor-defense-core/README.md).
+The 0.5.0 defense gate uses [`aor-defense-core` 0.1.1](crates/aor-defense-core/README.md).
 Hosts can use the [defense API](docs/defense-api.md) without linking the
 runtime or its SQLite adapter.
 
@@ -93,7 +125,7 @@ Hosts must still keep credentials out of identifiers and metadata.
 
 `aor-verify` writes `verify/<task>-<lowercase head_sha>.json` when both
 `head_sha` and `result` are present. A half-declared binding, an
-invalid HEAD or an empty result is a `High` rejection with no artifact.
+invalid HEAD or an empty result produces a `Warn` finding and no artifact.
 
 A close request must carry the verification artifact and its digest:
 
@@ -109,9 +141,8 @@ A close request must carry the verification artifact and its digest:
 `aor-close` rejects a missing artifact, missing/malformed/mismatched
 digest, non-substantive evidence (empty command or HEAD), a task or
 HEAD that does not match `todo_id`/`head_sha`, or a non-passing
-verification result. Each rejection is a `High` finding with a
-`close.*` code, so the managed-dispatch or outbound-boundary host can
-refuse the close. `aor-handoff` applies the same digest rule to
+verification result. Each gap produces a `Warn` finding with a
+`close.*` code. `aor-handoff` applies the same digest rule to
 `handoff_index`/`handoff_ref`.
 
 ## Structured repair suggestions
@@ -148,14 +179,14 @@ with `--gate`.
 Temporary worktree sandboxes are leases with a teardown contract.
 `aor-resource` reads `worktrees` on a dispatch event. A sandbox whose
 `state` is `failed`, `aborted`, `cancelled`, `timed_out` or `expired`, or
-whose `expires_ms` has passed, produces a High
+whose `expires_ms` has passed, produces a Warn
 `resource.worktree_cleanup_required` finding. Its
 `resource.cleanup_worktree` repair names the path, branch, `rollback_to`
 base commit, force removal and branch deletion, so the host's teardown is
 deterministic instead of guessed. The host then reports `worktree_cleanup`
 (`removed`, `branch_deleted`, `dirty`): a claim that leaves a directory,
 branch or dirty worktree behind, omits `branch_deleted`, or names a
-different branch is High `resource.worktree_residue`, while a complete
+different branch is Warn `resource.worktree_residue`, while a complete
 claim is Info `resource.worktree_clean`. Send the cleanup
 assertion with the same `trace_id` to keep acquire → timeout/failure →
 cleanup evidence in one ledger chain.
@@ -166,11 +197,11 @@ Gate definitions are host-neutral. The same gate runs at different
 strengths depending on which adapter executes it:
 
 - `managed-dispatch` — a managed host owns the dispatch itself, so profiles here
-  may fail closed.
+  may fail closed on defense refusals.
 - `hook-observe` — a lifecycle-hook host observes and raises threshold
   events; it never blocks native host behavior.
-- `outbound-boundary` — outbound checkers; fail-closed on
-  irreversible operations.
+- `outbound-boundary` — outbound checkers; the executor owns
+  defense refusals.
 
 Every channel a gate applies to is declared in the gate's `profiles`;
 partial support is `Incomplete`, never silently dropped.
@@ -179,7 +210,9 @@ partial support is `Incomplete`, never silently dropped.
 
 The CLI's SQLite store is the single source of truth — `records`
 (trace-indexed), `observations` (tamper-evident hash-chained), `counters`,
-`todos`, `memory`. Markdown,
+`todos`, `memory`. Migration 4 adds `runtime_rules`, `trajectory_signals`,
+`evolution_strikes` and `workspace_priors`. Keep the database and artifacts
+outside Git worktrees. Markdown,
 dashboards and any vault export are read-only projections. Existing
 ledgers and curated notes migrate through `aor import`.
 

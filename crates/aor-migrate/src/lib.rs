@@ -206,15 +206,14 @@ fn parse_frontmatter(text: &str) -> Frontmatter {
     fm
 }
 
-/// File modification time in epoch ms; falls back to `now_ms()` when the
-/// platform can't supply one (import must not fail on metadata alone).
-fn file_mtime_ms(path: &Path) -> u64 {
-    std::fs::metadata(path)
+fn file_mtime_ms(path: &Path) -> Result<u64> {
+    let modified = std::fs::metadata(path)
         .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or_else(now_ms)
+        .map_err(|e| Error::msg(e.to_string()))?;
+    let duration = modified
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::msg(e.to_string()))?;
+    u64::try_from(duration.as_millis()).map_err(|e| Error::msg(e.to_string()))
 }
 
 /// Collect `*.md` files under `dir` recursively. Dot-prefixed entries
@@ -281,7 +280,12 @@ pub fn import_vault(dir: &Path, store: &dyn Store) -> Result<ImportReport> {
             continue;
         }
         let fm = parse_frontmatter(&text);
-        let mtime = file_mtime_ms(&path);
+        let mtime = file_mtime_ms(&path).unwrap_or_else(|error| {
+            report.notes.push(format!(
+                "{rel}: mtime unavailable ({error}), using import time"
+            ));
+            now_ms()
+        });
         let entry = MemoryEntry {
             id: 0,
             kind: fm.kind.unwrap_or_else(|| "fact".to_string()),
@@ -403,7 +407,7 @@ pub fn parity(pairs: &[(&str, u64)], store: &dyn Store) -> Vec<ParityReport> {
             expected: *expected,
             actual: store
                 .memory(Some(kind), usize::MAX)
-                .map(|v| v.len() as u64)
+                .map(|v| u64::try_from(v.len()).unwrap_or(u64::MAX))
                 .unwrap_or(0),
         })
         .collect()
@@ -437,6 +441,9 @@ mod tests {
     }
 
     impl Store for SpyStore {
+        fn rule_transaction(&self, op: aor::RuleOperation<'_>) -> Result<()> {
+            self.inner.rule_transaction(op)
+        }
         fn append_record(&self, r: &Record) -> Result<i64> {
             self.inner.append_record(r)
         }

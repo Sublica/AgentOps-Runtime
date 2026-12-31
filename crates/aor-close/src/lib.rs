@@ -1,10 +1,8 @@
 //! aor-close — Close-Gate gate for AgentOps-Runtime.
 //!
 //! Close-Gate: delivery closure as a sweep-based advisory plus a
-//! fail-closed evidence binding on close events. The gate emits findings,
-//! stable rejection codes and records only; it never blocks. `High`
-//! findings fold to `Verdict::Refuse`, and the host channel that owns the
-//! close action applies the fail-closed decision.
+//! digest check on close events. Evidence gaps produce warnings with
+//! stable codes. The host owns the close operation.
 //!
 //! ## Todo `detail` fields read (sweep)
 //!
@@ -36,7 +34,7 @@
 //! members inline:
 //! - `N stale in-progress deliveries: <ids>` — `Warn`; `in_progress`
 //!   todos whose `updated_ms` is older than [`STALE_MS`].
-//! - `N long-blocked deliveries: <ids>` — `High`; `blocked` todos whose
+//! - `N long-blocked deliveries: <ids>` — `Warn`; `blocked` todos whose
 //!   `updated_ms` is older than [`BLOCKED_MS`].
 //! - `duplicate delivery state: <titles>` — `Warn`; titles carried by
 //!   todos under more than one distinct `detail.scope`.
@@ -47,7 +45,7 @@
 //!
 //! `observe` findings are `Info` only for a verified binding
 //! (`close.verified`, plus a `Record`); every unverifiable or mismatched
-//! close is `High` with its rejection code.
+//! close is `Warn` with its rejection code.
 
 use aor::{
     Enforcement, Event, EventKind, EvidenceCheck, EvidenceRef, Finding, Gate, GateContext,
@@ -55,8 +53,7 @@ use aor::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Stable machine-readable codes carried by close findings. A `High`
-/// with one of these codes folds to `Verdict::Refuse` at the host.
+/// Stable machine-readable codes carried by close findings. Evidence gaps are advisory.
 pub mod codes {
     pub const TODO_ID_MISSING: &str = "close.todo_id_missing";
     pub const VERIFICATION_MISSING: &str = "close.verification_missing";
@@ -115,7 +112,7 @@ impl Gate for CloseGate {
         else {
             return Ok(vec![Finding::coded(
                 "close",
-                Severity::High,
+                Severity::Warn,
                 codes::TODO_ID_MISSING,
                 "close request has no todo_id — cannot bind delivery evidence",
             )]);
@@ -124,7 +121,7 @@ impl Gate for CloseGate {
         let Some(reference) = evidence_ref(&event.detail) else {
             return Ok(vec![Finding::coded(
                 "close",
-                Severity::High,
+                Severity::Warn,
                 codes::VERIFICATION_MISSING,
                 format!("close requested for {todo_id} without verification evidence"),
             )]);
@@ -205,7 +202,7 @@ impl Gate for CloseGate {
         if !blocked_ids.is_empty() {
             findings.push(Finding::new(
                 "close",
-                Severity::High,
+                Severity::Warn,
                 format!(
                     "{} long-blocked deliveries: {}",
                     blocked_ids.len(),
@@ -288,7 +285,7 @@ fn evidence_ref(detail: &serde_json::Value) -> Option<EvidenceRef> {
 }
 
 /// Validate a digest-verified artifact as substantive verification
-/// evidence for this delivery. Any failure is a `High` pseudo-completion
+/// evidence for this delivery. Any failure is a `Warn` pseudo-completion
 /// rejection.
 fn verified_close(
     todo_id: &str,
@@ -399,7 +396,7 @@ fn verified_close(
 }
 
 fn rejection(code: &str, message: String, artifact: &str) -> Finding {
-    let mut finding = Finding::coded("close", Severity::High, code, message);
+    let mut finding = Finding::coded("close", Severity::Warn, code, message);
     finding.artifact = Some(artifact.to_string());
     finding
 }
@@ -424,7 +421,7 @@ mod tests {
             result: "pass".to_string(),
             ts_ms: 1,
         };
-        let bytes = evidence.to_json().into_bytes();
+        let bytes = evidence.to_json().unwrap().into_bytes();
         let artifact = ctx
             .artifacts
             .write(&format!("verify/{task}-abcdef1234567890.json"), &bytes)
@@ -487,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn long_blocked_fires_high_tier() {
+    fn long_blocked_warns() {
         let mut ctx = make_ctx();
         let old = aor::now_ms() - BLOCKED_MS - 1_000;
         ctx.store
@@ -496,7 +493,7 @@ mod tests {
 
         let findings = CloseGate.sweep(&mut ctx).unwrap();
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].message, "1 long-blocked deliveries: b1");
         assert_eq!(
             ctx.emitted[0].summary,
@@ -622,32 +619,32 @@ mod tests {
     }
 
     #[test]
-    fn close_without_evidence_is_refused() {
+    fn close_without_evidence_warns() {
         let mut ctx = make_ctx();
         let ev = Event::new(EventKind::Close, serde_json::json!({ "todo_id": "t9" }));
         let findings = CloseGate.observe(&ev, &mut ctx).unwrap();
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(
             findings[0].code.as_deref(),
             Some(codes::VERIFICATION_MISSING)
         );
-        assert!(aor::Verdict::of(&findings).refused());
+        assert!(!aor::Verdict::of(&findings).refused());
         assert!(ctx.emitted.is_empty());
     }
 
     #[test]
-    fn close_without_todo_id_is_refused() {
+    fn close_without_todo_id_warns() {
         let mut ctx = make_ctx();
         let ev = Event::new(EventKind::Close, serde_json::json!({}));
         let findings = CloseGate.observe(&ev, &mut ctx).unwrap();
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::TODO_ID_MISSING));
-        assert!(aor::Verdict::of(&findings).refused());
+        assert!(!aor::Verdict::of(&findings).refused());
     }
 
     #[test]
-    fn unverifiable_evidence_is_refused_with_coded_rejection() {
+    fn unverifiable_evidence_warns_with_coded_rejection() {
         let mut ctx = make_ctx();
         let (artifact, digest) = bind_evidence(&ctx, "t9");
         for (detail, code) in [
@@ -685,15 +682,15 @@ mod tests {
         ] {
             let ev = Event::new(EventKind::Close, detail);
             let findings = CloseGate.observe(&ev, &mut ctx).unwrap();
-            assert_eq!(findings[0].severity, Severity::High, "{code}");
+            assert_eq!(findings[0].severity, Severity::Warn, "{code}");
             assert_eq!(findings[0].code.as_deref(), Some(code));
-            assert!(aor::Verdict::of(&findings).refused());
+            assert!(!aor::Verdict::of(&findings).refused());
         }
         assert!(ctx.emitted.is_empty());
     }
 
     #[test]
-    fn non_substantive_evidence_is_refused() {
+    fn non_substantive_evidence_warns() {
         let mut ctx = make_ctx();
         for (mut evidence, code) in [
             (
@@ -738,7 +735,7 @@ mod tests {
             ),
         ] {
             evidence.ts_ms = 1;
-            let bytes = evidence.to_json().into_bytes();
+            let bytes = evidence.to_json().unwrap().into_bytes();
             let artifact = ctx
                 .artifacts
                 .write(
@@ -756,15 +753,15 @@ mod tests {
                 }),
             );
             let findings = CloseGate.observe(&ev, &mut ctx).unwrap();
-            assert_eq!(findings[0].severity, Severity::High, "{code}");
+            assert_eq!(findings[0].severity, Severity::Warn, "{code}");
             assert_eq!(findings[0].code.as_deref(), Some(code));
-            assert!(aor::Verdict::of(&findings).refused());
+            assert!(!aor::Verdict::of(&findings).refused());
         }
         assert!(ctx.emitted.is_empty());
     }
 
     #[test]
-    fn head_mismatch_and_malformed_evidence_are_refused() {
+    fn head_mismatch_and_malformed_evidence_warn() {
         let mut ctx = make_ctx();
         let (artifact, digest) = bind_evidence(&ctx, "t9");
         let ev = Event::new(
@@ -777,7 +774,7 @@ mod tests {
             }),
         );
         let findings = CloseGate.observe(&ev, &mut ctx).unwrap();
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::HEAD_MISMATCH));
 
         let malformed = ctx
@@ -794,7 +791,7 @@ mod tests {
             }),
         );
         let findings = CloseGate.observe(&ev, &mut ctx).unwrap();
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::EVIDENCE_MALFORMED));
         assert!(ctx.emitted.is_empty());
     }

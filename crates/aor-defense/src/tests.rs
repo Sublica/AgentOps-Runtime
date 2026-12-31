@@ -428,6 +428,12 @@ fn artifact_paths_are_confined_and_writes_must_succeed() {
     }
     let mut ctx = TestContext::new(MemStore::new(), Unavailable);
     assert!(DefenseGate.observe(&event, &mut ctx).is_err());
+    let threat = Event::new(EventKind::ToolCall, json!({"command":"sudo rm -rf /"}));
+    let blocked = DefenseGate.observe(&threat, &mut ctx).unwrap();
+    assert!(aor::Verdict::of(&blocked).refused());
+    assert!(blocked
+        .iter()
+        .any(|f| f.code.as_deref() == Some("defense.evidence_unavailable")));
     assert!(ctx.emitted.is_empty());
 }
 

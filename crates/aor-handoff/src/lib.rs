@@ -13,20 +13,20 @@
 //!   serialized and persisted to the [`aor::ArtifactSink`] as
 //!   `handoff/<ts_ms>.json`; the `Info` finding and the emitted record
 //!   carry the returned artifact id. A present-but-malformed value is a
-//!   `High` rejection: an unreadable artifact cannot prove anything.
+//!   `Warn` rejection: an unreadable artifact cannot prove anything.
 //! - `handoff_sha256` (string): sha256 hex the caller declares for the
 //!   index bytes or referenced artifact. With an inline index it is
 //!   checked before persistence; with `handoff_ref` it binds the
 //!   reference to stored bytes. Missing, malformed or mismatched
-//!   digests are `High` rejections.
+//!   digests are `Warn` rejections.
 //! - `handoff_ref` (string): reference to a handoff artifact persisted
 //!   earlier. The gate reads it back and verifies the declared digest;
-//!   a missing artifact is a `High` rejection. Checked only when no
+//!   a missing artifact is a `Warn` rejection. Checked only when no
 //!   `handoff_index` is present.
 //!
 //! A Compact/Dispatch event with no evidence field warns — no durable
 //! artifact stands behind the handoff. Claimed-but-unverifiable evidence
-//! is `High` so the host channel can fail closed. Every finding carries a
+//! is `Warn` and remains advisory. Every finding carries a
 //! stable [`codes`] value. The gate emits findings and records only;
 //! whether they block is the host channel's decision.
 
@@ -36,8 +36,7 @@ use aor::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Stable machine-readable codes carried by handoff findings. A `High`
-/// with one of these codes folds to `Verdict::Refuse` at the host.
+/// Stable machine-readable codes carried by handoff findings. Evidence gaps are advisory.
 pub mod codes {
     pub const INDEX_PERSISTED: &str = "handoff.index_persisted";
     pub const INDEX_MALFORMED: &str = "handoff.index_malformed";
@@ -138,7 +137,7 @@ impl Gate for HandoffGate {
                 Err(e) => {
                     return Ok(vec![Finding::coded(
                         "handoff",
-                        Severity::High,
+                        Severity::Warn,
                         codes::INDEX_MALFORMED,
                         format!("malformed handoff_index — rejected, not paraphrased: {e}"),
                     )]);
@@ -147,7 +146,7 @@ impl Gate for HandoffGate {
             if index.is_empty() {
                 return Ok(vec![Finding::coded(
                     "handoff",
-                    Severity::High,
+                    Severity::Warn,
                     codes::INDEX_EMPTY,
                     "handoff_index carries no conclusions, verified claims, files, decisions or risks",
                 )]);
@@ -162,7 +161,7 @@ impl Gate for HandoffGate {
                     let Some(declared) = value.as_str() else {
                         return Ok(vec![Finding::coded(
                             "handoff",
-                            Severity::High,
+                            Severity::Warn,
                             codes::DIGEST_MALFORMED,
                             "handoff_sha256 must be a 64-character hexadecimal sha256",
                         )]);
@@ -170,7 +169,7 @@ impl Gate for HandoffGate {
                     if !aor::is_sha256_hex(declared) {
                         return Ok(vec![Finding::coded(
                             "handoff",
-                            Severity::High,
+                            Severity::Warn,
                             codes::DIGEST_MALFORMED,
                             "handoff_sha256 is not a 64-character hexadecimal sha256",
                         )]);
@@ -178,7 +177,7 @@ impl Gate for HandoffGate {
                     if !declared.eq_ignore_ascii_case(&digest) {
                         return Ok(vec![Finding::coded(
                             "handoff",
-                            Severity::High,
+                            Severity::Warn,
                             codes::DIGEST_MISMATCH,
                             "handoff_index does not match the declared handoff_sha256",
                         )]);
@@ -213,7 +212,7 @@ impl Gate for HandoffGate {
             let Some(reference) = EvidenceRef::from_value(raw) else {
                 return Ok(vec![Finding::coded(
                     "handoff",
-                    Severity::High,
+                    Severity::Warn,
                     codes::REF_INVALID,
                     "handoff_ref must be a non-empty string or evidence object",
                 )]);
@@ -225,7 +224,7 @@ impl Gate for HandoffGate {
                     _ => {
                         return Ok(vec![Finding::coded(
                             "handoff",
-                            Severity::High,
+                            Severity::Warn,
                             codes::DIGEST_MALFORMED,
                             "handoff_sha256 must be a 64-character hexadecimal sha256",
                         )]);
@@ -242,7 +241,7 @@ impl Gate for HandoffGate {
         if detail.get("handoff_sha256").is_some_and(|v| !v.is_null()) {
             return Ok(vec![Finding::coded(
                 "handoff",
-                Severity::High,
+                Severity::Warn,
                 codes::DIGEST_MISSING,
                 "handoff_sha256 declared without handoff_index or handoff_ref",
             )]);
@@ -258,7 +257,7 @@ impl Gate for HandoffGate {
 }
 
 /// Turn a shared evidence check into a coded handoff finding. Only
-/// `Verified` is accepted; every other state is a `High` rejection.
+/// `Verified` is accepted; every other state is a `Warn` rejection.
 fn evidence_finding(reference: &EvidenceRef, check: EvidenceCheck) -> Finding {
     let artifact = Some(reference.artifact.clone());
     match check {
@@ -275,7 +274,7 @@ fn evidence_finding(reference: &EvidenceRef, check: EvidenceCheck) -> Finding {
         EvidenceCheck::ArtifactMissing => {
             let mut finding = Finding::coded(
                 "handoff",
-                Severity::High,
+                Severity::Warn,
                 codes::REF_MISSING,
                 format!("handoff artifact not found: {}", reference.artifact),
             );
@@ -285,7 +284,7 @@ fn evidence_finding(reference: &EvidenceRef, check: EvidenceCheck) -> Finding {
         EvidenceCheck::DigestMissing => {
             let mut finding = Finding::coded(
                 "handoff",
-                Severity::High,
+                Severity::Warn,
                 codes::DIGEST_MISSING,
                 format!(
                     "handoff reference carries no digest — cannot verify: {}",
@@ -298,7 +297,7 @@ fn evidence_finding(reference: &EvidenceRef, check: EvidenceCheck) -> Finding {
         EvidenceCheck::DigestMalformed => {
             let mut finding = Finding::coded(
                 "handoff",
-                Severity::High,
+                Severity::Warn,
                 codes::DIGEST_MALFORMED,
                 format!(
                     "handoff reference digest is not a 64-character hexadecimal sha256: {}",
@@ -311,7 +310,7 @@ fn evidence_finding(reference: &EvidenceRef, check: EvidenceCheck) -> Finding {
         EvidenceCheck::DigestMismatch { declared, computed } => {
             let mut finding = Finding::coded(
                 "handoff",
-                Severity::High,
+                Severity::Warn,
                 codes::DIGEST_MISMATCH,
                 format!(
                     "handoff artifact drifted from declared digest: {} (declared {}…, computed {}…)",
@@ -420,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_index_digest_mismatch_is_high_and_not_persisted() {
+    fn inline_index_digest_mismatch_warns_and_is_not_persisted() {
         let mut ctx = ctx();
         let event = Event::new(
             EventKind::Compact,
@@ -430,9 +429,9 @@ mod tests {
             }),
         );
         let findings = HandoffGate.observe(&event, &mut ctx).unwrap();
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::DIGEST_MISMATCH));
-        assert!(aor::Verdict::of(&findings).refused());
+        assert!(!aor::Verdict::of(&findings).refused());
         assert!(ctx.emitted.is_empty());
     }
 
@@ -459,9 +458,9 @@ mod tests {
         ] {
             let event = Event::new(EventKind::Compact, detail);
             let findings = HandoffGate.observe(&event, &mut ctx).unwrap();
-            assert_eq!(findings[0].severity, Severity::High, "{code}");
+            assert_eq!(findings[0].severity, Severity::Warn, "{code}");
             assert_eq!(findings[0].code.as_deref(), Some(code));
-            assert!(aor::Verdict::of(&findings).refused());
+            assert!(!aor::Verdict::of(&findings).refused());
         }
         assert!(ctx.emitted.is_empty());
     }
@@ -487,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn unverifiable_refs_are_high_rejections() {
+    fn unverifiable_refs_produce_warnings() {
         let mut ctx = ctx();
         let artifact = ctx
             .artifacts
@@ -517,9 +516,9 @@ mod tests {
         ] {
             let event = Event::new(EventKind::Dispatch, detail);
             let findings = HandoffGate.observe(&event, &mut ctx).unwrap();
-            assert_eq!(findings[0].severity, Severity::High, "{code}");
+            assert_eq!(findings[0].severity, Severity::Warn, "{code}");
             assert_eq!(findings[0].code.as_deref(), Some(code));
-            assert!(aor::Verdict::of(&findings).refused());
+            assert!(!aor::Verdict::of(&findings).refused());
         }
         assert!(ctx.emitted.is_empty());
     }

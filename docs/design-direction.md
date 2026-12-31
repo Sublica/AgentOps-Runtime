@@ -32,14 +32,14 @@ lane completeness (`capabilities()`).
 Gate crates own the **standard language of agent-runtime semantics**:
 dispatch contracts, payload budgets, handoff artifacts, verification
 evidence, closure sweeps, decision integrity, resource exclusivity,
-wait discipline. That language is defined at full strength — including
-fail-closed verdicts — independent of what any single host can do.
+wait discipline. These workflow mechanisms are advisory. Only defense
+can issue a refusal for a destructive action or severe security violation.
 
 Host adapters **project a subset** of that language onto a host's native
 capabilities:
 
 - `managed-dispatch` — a managed host executes dispatches itself, so the
-  full profile lands, including fail-closed rejection.
+  full profile lands, including enforcement of defense refusals.
 - `hook-observe` — a lifecycle-hook host can observe and raise threshold
   events but never blocks native behavior; that subset is the complete
   hook-observe projection, not a crippled gate.
@@ -58,6 +58,28 @@ Corollaries:
   construction.
 - New gates are added at language strength; subset adequacy is a
   per-adapter question answered later.
+
+## Runtime governance in 0.5.0
+
+The gate-neutral `aor::RuleGovernor` evaluates declarative trajectory signals.
+Dispatch reports creation, wait reports tools and idle time, and verification
+reports failures and resolves the session on a passing result. The governor
+partitions strikes by workspace, session, rule scope and rule ID. Its SQLite
+transaction commits the signal, counters, metrics and lifecycle together.
+
+Nomosica governance uses online Welford statistics for evaluation latency
+in microseconds and utility. The exponential moving average gives each new
+sample a weight of 0.2. Use `Runtime::with_governance` to adjust the defaults.
+
+| Adaptive transition | Default condition |
+|---|---|
+| Trial to active | At least 3 directives, positive utility EMA and no overrides |
+| Retired | One override, or a false-positive rate above 50% after at least 5 directives |
+| Suppressed | Negative utility EMA after at least 3 outcomes, or 30 days without a match |
+
+Pinned rules bypass automatic deactivation. A sweep and the pre-evaluation
+check enforce staleness. Review and suspension are requests to the host.
+The runtime never launches reviewers or changes a host session itself.
 
 ## Composition
 

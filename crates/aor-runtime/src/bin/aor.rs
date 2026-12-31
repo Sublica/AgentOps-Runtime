@@ -1,7 +1,7 @@
 //! aor — AgentOps-Runtime CLI.
 //!
 //! Subcommands: registry | observe | check | serve | sweep | update |
-//! verify-chain | records | memory | import. `check` answers a gate
+//! verify-chain | records | memory | rules | import. `check` answers a gate
 //! verdict for one event (exit 0/10/20); `serve` keeps the runtime
 //! resident behind NDJSON for non-Rust hosts; `update` runs the tool
 //! updaters named by `auto_update` in config.json; `verify-chain`
@@ -10,6 +10,7 @@
 
 use aor::{Enforcement, Event, EventKind, MemoryEntry, ProfileState};
 use aor_runtime::{gate_descriptors, render_findings, Runtime};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -217,11 +218,15 @@ fn serve(rt: Runtime) -> aor::Result<()> {
                 Ok(findings) => reply(serde_json::json!({"findings": findings})),
                 Err(e) => serde_json::json!({"id": id, "error": e.to_string()}),
             },
+            Some(name) if name.starts_with("rules.") => match rules_request(&rt, name, &params) {
+                Ok(value) => reply(value),
+                Err(e) => json!({"id":id,"error":e.to_string()}),
+            },
             Some("records") => {
                 let limit = params
                     .get("limit")
                     .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(50) as usize;
+                    .map_or(50, |n| usize::try_from(n).unwrap_or(usize::MAX));
                 let gate = params.get("gate").and_then(serde_json::Value::as_str);
                 let trace_id = aor::trace_id_from_detail(&params);
                 match query_records(&rt, gate, trace_id.as_deref(), limit) {
@@ -301,7 +306,94 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+fn rules_request(rt: &Runtime, method: &str, p: &Value) -> aor::Result<Value> {
+    let field = |k: &str| p.get(k).and_then(Value::as_str);
+    let scope = field("workspace_scope");
+    match method {
+        "rules.load" => {
+            let revive = match p.get("revive_deactivated") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(aor::Error::msg("revive_deactivated requires a boolean")),
+            };
+            let count = if let Some(path) = field("path") {
+                rt.reload_rules_from_path(path, revive)?
+            } else if let Some(input) = field("source") {
+                rt.load_rules_str(input, revive)?
+            } else if let Some(rules) = p.get("rules") {
+                rt.load_rules_str(&json!({"rules":rules}).to_string(), revive)?
+            } else {
+                return Err(aor::Error::msg("expected path, source or rules"));
+            };
+            Ok(json!({"loaded":count}))
+        }
+        "rules.list" => Ok(json!({"rules":rt.list_rules(scope)?})),
+        "rules.override" => {
+            rt.record_human_override(
+                scope.unwrap_or_default(),
+                field("rule_id").ok_or_else(|| aor::Error::msg("missing rule_id"))?,
+            )?;
+            Ok(json!({"ok":true}))
+        }
+        "rules.feedback" => {
+            let feedback = serde_json::from_value(p.clone())
+                .map_err(|_| aor::Error::msg("invalid feedback"))?;
+            let directive = rt.feedback(
+                scope.unwrap_or_default(),
+                field("session_key").unwrap_or_default(),
+                feedback,
+            )?;
+            Ok(json!({"directive":directive}))
+        }
+        "rules.export" => Ok(json!(rt.export_sanitized_bundle()?)),
+        "rules.import" => {
+            let bundle = serde_json::from_value(p.get("bundle").unwrap_or(p).clone())
+                .map_err(|_| aor::Error::msg("invalid bundle"))?;
+            Ok(json!(rt.import_sanitized_bundle(&bundle)?))
+        }
+        _ => Err(aor::Error::msg("unknown rules method")),
+    }
+}
+
+fn rules_cli(rt: &Runtime, args: &[String]) -> aor::Result<()> {
+    let scope = flag_value(args, "--scope");
+    let arg = || {
+        args.get(2)
+            .filter(|s| !s.starts_with("--"))
+            .ok_or_else(|| aor::Error::msg("missing rules argument"))
+    };
+    let (method, params) = match args.get(1).map(String::as_str) {
+        Some("load") => (
+            "rules.load",
+            json!({"path":arg()?,"revive_deactivated":args.iter().any(|a|a=="--revive-deactivated")}),
+        ),
+        Some("list") => ("rules.list", json!({"workspace_scope":scope})),
+        Some("override") => (
+            "rules.override",
+            json!({"rule_id":arg()?,"workspace_scope":scope}),
+        ),
+        Some("false-positive") => (
+            "rules.feedback",
+            json!({"kind":"false_positive","rule_id":arg()?,"workspace_scope":scope}),
+        ),
+        Some("export") => ("rules.export", Value::Null),
+        Some("import") => {
+            let bytes =
+                std::fs::read(arg()?).map_err(|e| aor::Error::msg(format!("read bundle: {e}")))?;
+            (
+                "rules.import",
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| aor::Error::msg("invalid JSON bundle"))?,
+            )
+        }
+        _ => usage(),
+    };
+    println!("{}", rules_request(rt, method, &params)?);
+    Ok(())
+}
+
 fn usage() -> ! {
+    eprintln!("aor rules load <path> [--revive-deactivated] | list [--scope S] | override <id> [--scope S] | false-positive <id> [--scope S] | export | import <path>");
     eprintln!("aor [--data-dir <absolute-dir>] [--config <file>] <command> [args]");
     eprintln!(
         "usage:\n  aor registry\n  aor observe <dispatch|compact|verify|close|tool-call> ['<json>']\n  aor check <dispatch|compact|verify|close|tool-call> ['<json>']\n  aor check close --task <id> [--verification <verification_id>]\n        exit 0 allow, 10 warn, 20 refuse — the outbound-boundary entry\n  aor serve                         NDJSON sidecar: {{id, method, params}} per line — observe/check/sweep/records\n  aor sweep\n  aor update                        run auto_update tools enabled in config.json\n  aor verify-chain                  re-check the observation tamper-evidence chain\n  aor records [--gate G] [--trace ID] [--limit N]\n  aor memory list [--kind K] [--limit N]\n  aor memory add --kind K --title T --body B [--tags a,b] [--source S]\n  aor import sqlite <db> <table> <kind>\n  aor import vault <dir>\n  aor import inbox <file>"
@@ -433,6 +525,7 @@ fn run() -> aor::Result<()> {
                 }
             }
         }
+        Some("rules") => rules_cli(&open_runtime()?, &args)?,
         Some("serve") => serve(open_runtime()?)?,
         Some("update") => run_updates(options.load()?)?,
         Some("verify-chain") => {

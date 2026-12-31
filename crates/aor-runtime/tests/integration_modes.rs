@@ -285,14 +285,14 @@ fn cli_check_dispatch_warns_missing_contract() {
 }
 
 #[test]
-fn cli_check_dispatch_refuses_exclusive_resource_conflict() {
+fn cli_check_dispatch_warns_on_exclusive_resource_conflict() {
     let detail = json!({
         "manifest": "[[resource]]\nname = \"synthetic-lock\"\nkind = \"port\"\nexclusive = true\n",
         "resources": ["synthetic-lock"],
         "active_leases": ["synthetic-lock"]
     })
     .to_string();
-    let stdout = check_verdict("dispatch", &detail, 20, "refuse");
+    let stdout = check_verdict("dispatch", &detail, 10, "warn");
     assert!(stdout.contains("exclusive resource conflict: synthetic-lock"));
 }
 
@@ -416,7 +416,7 @@ fn verify_to_close_round_trip_via_cli_and_sidecar() {
         "",
     );
     let missing_stdout = String::from_utf8(missing.stdout).expect("UTF-8 stdout");
-    assert_eq!(missing.status.code(), Some(20), "{missing_stdout}");
+    assert_eq!(missing.status.code(), Some(10), "{missing_stdout}");
     assert!(missing_stdout.contains("runtime.verification_not_found"));
 
     // Second verify for the same task on another HEAD makes auto-resolve ambiguous.
@@ -433,10 +433,10 @@ fn verify_to_close_round_trip_via_cli_and_sidecar() {
             }
         }
     });
-    let _ = fixture.serve(&format!("{second_verify}\n"));
+    fixture.serve(&format!("{second_verify}\n"));
     let ambig = fixture.invoke(&["check", "close", "--task", "task-e2e"], "");
     let ambig_stdout = String::from_utf8(ambig.stdout).expect("UTF-8 stdout");
-    assert_eq!(ambig.status.code(), Some(20), "{ambig_stdout}");
+    assert_eq!(ambig.status.code(), Some(10), "{ambig_stdout}");
     assert!(ambig_stdout.contains("runtime.verification_ambiguous"));
 }
 
@@ -446,16 +446,16 @@ fn cli_check_toolcall_allows() {
 }
 
 #[test]
-fn cli_check_close_refuses_pseudo_completion_and_allows_bound_evidence() {
+fn cli_check_close_warns_on_pseudo_completion_and_allows_bound_evidence() {
     let fixture = Fixture::new();
 
     // A close with no verification artifact is a pseudo-completion.
-    let refused_detail = json!({"todo_id": "task-1"}).to_string();
-    let refused = fixture.invoke(&["check", "close", &refused_detail], "");
-    let refused_stdout = String::from_utf8(refused.stdout).expect("UTF-8 stdout");
-    assert_eq!(refused.status.code(), Some(20), "{refused_stdout}");
-    assert!(refused_stdout.contains("verdict: refuse"));
-    assert!(refused_stdout.contains("close.verification_missing"));
+    let warned_detail = json!({"todo_id": "task-1"}).to_string();
+    let warned = fixture.invoke(&["check", "close", &warned_detail], "");
+    let warned_stdout = String::from_utf8(warned.stdout).expect("UTF-8 stdout");
+    assert_eq!(warned.status.code(), Some(10), "{warned_stdout}");
+    assert!(warned_stdout.contains("verdict: warn"));
+    assert!(warned_stdout.contains("close.verification_missing"));
 
     // A digest-bound VerificationEvidence artifact proves the close.
     let evidence = json!({
@@ -624,14 +624,14 @@ fn stdio_exposes_structured_repairs_for_budget_and_lease_diagnostics() {
     assert_eq!(budget["repairs"][0]["params"]["budget_bytes"], 64 * 1024);
 
     let resource = result(&replies[1], json!(2));
-    assert_eq!(resource["verdict"], "refuse");
+    assert_eq!(resource["verdict"], "warn");
     let expired = resource["findings"]
         .as_array()
         .expect("resource findings")
         .iter()
         .find(|finding| finding["code"] == "resource.lease_expired")
         .expect("expired lease finding");
-    assert_eq!(expired["severity"], "high");
+    assert_eq!(expired["severity"], "warn");
     assert_eq!(expired["repairs"][0]["action"], "resource.renew_lease");
     assert_eq!(
         expired["repairs"][0]["params"]["resource"],
@@ -667,9 +667,9 @@ fn cli_trace_ledger_and_worktree_cleanup_lifecycle() {
         "now_ms": 2_000
     })
     .to_string();
-    let refused = fixture.invoke(&["check", "dispatch", &expired], "");
-    let stdout = String::from_utf8(refused.stdout).expect("UTF-8 stdout");
-    assert_eq!(refused.status.code(), Some(20), "{stdout}");
+    let warned = fixture.invoke(&["check", "dispatch", &expired], "");
+    let stdout = String::from_utf8(warned.stdout).expect("UTF-8 stdout");
+    assert_eq!(warned.status.code(), Some(10), "{stdout}");
     assert!(stdout.contains("resource.worktree_cleanup_required"));
     assert!(stdout.contains("temporary worktree cleanup required: /tmp/aor-fixture-wt"));
 
@@ -763,7 +763,7 @@ fn cli_incomplete_worktree_cleanup_claim_is_residue() {
     .to_string();
     let output = fixture.invoke(&["check", "dispatch", &detail], "");
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
-    assert_eq!(output.status.code(), Some(20), "{stdout}");
+    assert_eq!(output.status.code(), Some(10), "{stdout}");
     assert!(
         stdout.contains("resource.worktree_cleanup_required"),
         "{stdout}"
@@ -859,4 +859,88 @@ fn sensitive_inputs_do_not_reach_the_observation_log_or_evidence_files() {
     assert!(contents.contains("input_sha256"));
     assert!(!contents.contains("synthetic-value"));
     assert!(fixture.invoke(&["verify-chain"], "").status.success());
+}
+
+#[test]
+fn rules_cli_and_sidecar_share_durable_state_outside_checkout() {
+    let fixture = Fixture::new();
+    let source = fixture.root.join("source.toml");
+    fs::write(
+        &source,
+        r#"[[rules]]
+id = "poll"
+title = "Repeated poll"
+signal = "tool_executed"
+[rules.action]
+kind = "emit_advisory"
+template = "Back off"
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        let output = fixture.invoke(args, "");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        cli(&["rules", "load", source.to_str().unwrap()])["loaded"],
+        1
+    );
+    let replies=fixture.serve(r#"{"id":1,"method":"rules.list"}
+{"id":2,"method":"check","params":{"kind":"tool-call","detail":{"trace":"t","tool":"read"}}}
+{"id":3,"method":"rules.feedback","params":{"kind":"turn_resolution","session_key":"t","resolved":true}}
+{"id":4,"method":"rules.export"}
+{"id":5,"method":"rules.override","params":{"rule_id":"poll"}}
+{"id":6,"method":"rules.load","params":{"rules":[{"id":"poll","title":"new","signal":"ToolExecuted","action":{"kind":"emit_advisory","template":"retry"}}]}}
+"#);
+    assert_eq!(replies[0]["result"]["rules"][0]["spec"]["id"], "poll");
+    assert_eq!(replies[1]["result"]["verdict"], "warn");
+    assert!(replies[2]["result"].is_object());
+    let bundle = &replies[3]["result"];
+    assert_eq!(bundle["rules"][0]["metrics"]["resolved_next_turn"], 1);
+    assert_eq!(replies[4]["result"]["ok"], true);
+    assert_eq!(replies[5]["result"]["loaded"], 1);
+    assert_eq!(cli(&["rules", "list"])["rules"][0]["lifecycle"], "retired");
+    let target = Fixture::new();
+    let request = json!({"id":7,"method":"rules.import","params":{"bundle":bundle}});
+    assert_eq!(
+        target.serve(&format!("{request}\n"))[0]["result"]["rules_imported"],
+        1
+    );
+    let file = fixture.root.join("export.json");
+    fs::write(&file, cli(&["rules", "export"]).to_string()).unwrap();
+    let third = Fixture::new();
+    assert!(third
+        .invoke(&["rules", "import", file.to_str().unwrap()], "")
+        .status
+        .success());
+    cli(&[
+        "rules",
+        "load",
+        source.to_str().unwrap(),
+        "--revive-deactivated",
+    ]);
+    cli(&["rules", "false-positive", "poll"]);
+    cli(&["rules", "override", "poll"]);
+    let record = &cli(&["rules", "list"])["rules"][0];
+    assert_eq!(record["metrics"]["false_positives"], 1);
+    assert_eq!(record["lifecycle"], "retired");
+}
+
+#[test]
+fn runtime_rejects_worktree_data_roots_before_creating_files() {
+    use aor::ArtifactSink;
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root.join(".git")).unwrap();
+    let data = fixture.root.join("subdir/runtime");
+    assert!(aor_store::SqliteStore::open(data.join("agentops.db")).is_err());
+    assert!(aor::fs::FsArtifacts::new(&data)
+        .write("verify/result", b"{}")
+        .is_err());
+    assert!(!data.exists());
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
 }

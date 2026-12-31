@@ -9,6 +9,8 @@ use aor::{
     GateContext, GateDescriptor, Record, Result, Severity, Store, VerificationEvidence,
 };
 use std::collections::BTreeSet;
+mod rules;
+pub use rules::RuleFeedback;
 
 /// Stable machine-readable codes emitted by the runtime adapter when
 /// resolving verification references for close events.
@@ -34,7 +36,7 @@ const EXPLICIT_CLOSE_EVIDENCE_KEYS: &[&str] = &[
 enum CloseResolution {
     PassThrough,
     Resolved(EvidenceRef),
-    Refuse(Finding),
+    Warning(Finding),
 }
 
 /// Every registered gate, in stable order.
@@ -62,18 +64,23 @@ pub fn gate_descriptors() -> Vec<&'static GateDescriptor> {
 /// observation is persisted unconditionally so the SQLite store refreshes
 /// alongside every observation.
 pub struct Runtime {
+    governance: aor::GovernanceConfig,
     store: Box<dyn Store>,
     artifacts: Box<dyn ArtifactSink>,
     gates: Vec<Box<dyn Gate>>,
 }
 
 struct Ctx<'a> {
+    governance: &'a aor::GovernanceConfig,
     store: &'a dyn Store,
     artifacts: &'a dyn ArtifactSink,
     emitted: Vec<Record>,
 }
 
 impl GateContext for Ctx<'_> {
+    fn governor(&self) -> aor::RuleGovernor<'_> {
+        aor::RuleGovernor::with_config(self.store, self.governance.clone())
+    }
     fn store(&self) -> &dyn Store {
         self.store
     }
@@ -88,6 +95,7 @@ impl GateContext for Ctx<'_> {
 impl Runtime {
     pub fn new(store: Box<dyn Store>, artifacts: Box<dyn ArtifactSink>) -> Self {
         Self {
+            governance: Default::default(),
             store,
             artifacts,
             gates: gates(),
@@ -101,6 +109,7 @@ impl Runtime {
         gates: Vec<Box<dyn Gate>>,
     ) -> Self {
         Self {
+            governance: Default::default(),
             store,
             artifacts,
             gates,
@@ -114,14 +123,23 @@ impl Runtime {
     /// finding, and the fan-out continues.
     pub fn dispatch(&self, event: &Event) -> Result<Vec<Finding>> {
         let kind = serde_json::to_value(event.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_else(|| format!("{:?}", event.kind));
+            .map_err(|e| aor::Error::msg(format!("event kind: {e}")))?;
+        let kind = kind
+            .as_str()
+            .ok_or_else(|| aor::Error::msg("expected a string event kind"))?;
         self.store
-            .append_observation(&kind, &event.observation_detail(), event.ts_ms)?;
+            .append_observation(kind, &event.observation_detail(), event.ts_ms)?;
         let trace_id = aor::trace_id_from_detail(&event.detail);
         let mut effective_event;
         let mut findings = Vec::new();
+        if self.explicit_rules(event, &mut findings).is_err() {
+            findings.push(Finding::coded(
+                "runtime",
+                Severity::Warn,
+                "rules.input_error",
+                "could not apply trajectory signal or feedback",
+            ));
+        }
         let dispatch_event = if event.kind == EventKind::Close {
             match self.resolve_close_evidence(&event.detail)? {
                 CloseResolution::PassThrough => event,
@@ -136,7 +154,7 @@ impl Runtime {
                     }
                     &effective_event
                 }
-                CloseResolution::Refuse(finding) => {
+                CloseResolution::Warning(finding) => {
                     findings.push(finding);
                     event
                 }
@@ -146,6 +164,7 @@ impl Runtime {
         };
         for gate in &self.gates {
             let mut ctx = Ctx {
+                governance: &self.governance,
                 store: &*self.store,
                 artifacts: &*self.artifacts,
                 emitted: Vec::new(),
@@ -179,9 +198,9 @@ impl Runtime {
 
         if let Some(raw_id) = explicit_id {
             let Some(id) = raw_id.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(CloseResolution::Refuse(Finding::coded(
+                return Ok(CloseResolution::Warning(Finding::coded(
                     "runtime",
-                    Severity::High,
+                    Severity::Warn,
                     codes::VERIFICATION_NOT_FOUND,
                     "close verification_id must be a non-empty string",
                 )));
@@ -198,9 +217,9 @@ impl Runtime {
                         .zip(resolved.sha256.as_deref())
                         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
                     if explicit.artifact != resolved.artifact || !sha_matches {
-                        return Ok(CloseResolution::Refuse(Finding::coded(
+                        return Ok(CloseResolution::Warning(Finding::coded(
                             "runtime",
-                            Severity::High,
+                            Severity::Warn,
                             codes::VERIFICATION_CONFLICT,
                             format!("verification_id {id} conflicts with explicit close evidence"),
                         )));
@@ -231,7 +250,7 @@ impl Runtime {
 
         // Deduplicate by artifact path keeping the newest record so a re-run
         // for the same (task, head_sha) resolves cleanly to its latest record,
-        // while distinct HEADs for the same task fail closed as ambiguous.
+        // while distinct HEADs for the same task are reported as ambiguous.
         let mut seen_artifacts = BTreeSet::new();
         let mut candidates: Vec<(EvidenceRef, VerificationEvidence)> = Vec::new();
         for record in self.store.records(Some("verify"), usize::MAX)? {
@@ -276,9 +295,9 @@ impl Runtime {
                         })
                     })
                     .collect();
-                Ok(CloseResolution::Refuse(Finding::coded(
+                Ok(CloseResolution::Warning(Finding::coded(
                     "runtime",
-                    Severity::High,
+                    Severity::Warn,
                     codes::VERIFICATION_AMBIGUOUS,
                     format!(
                         "multiple verification candidates match todo_id {todo_id}; specify verification_id or head_sha: {}",
@@ -291,9 +310,9 @@ impl Runtime {
 
     fn resolve_verification_id(&self, id: &str) -> Result<CloseResolution> {
         if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
-            return Ok(CloseResolution::Refuse(Finding::coded(
+            return Ok(CloseResolution::Warning(Finding::coded(
                 "runtime",
-                Severity::High,
+                Severity::Warn,
                 codes::VERIFICATION_NOT_FOUND,
                 format!("invalid verification_id: {id}"),
             )));
@@ -325,9 +344,9 @@ impl Runtime {
         match matches.len() {
             1 => return Ok(CloseResolution::Resolved(matches.remove(0))),
             n if n > 1 => {
-                return Ok(CloseResolution::Refuse(Finding::coded(
+                return Ok(CloseResolution::Warning(Finding::coded(
                     "runtime",
-                    Severity::High,
+                    Severity::Warn,
                     codes::VERIFICATION_AMBIGUOUS,
                     format!("verification_id {id} matches {n} distinct records"),
                 )));
@@ -345,9 +364,9 @@ impl Runtime {
                 }
             }
         }
-        Ok(CloseResolution::Refuse(Finding::coded(
+        Ok(CloseResolution::Warning(Finding::coded(
             "runtime",
-            Severity::High,
+            Severity::Warn,
             codes::VERIFICATION_NOT_FOUND,
             format!("verification_id not found: {id}"),
         )))
@@ -359,8 +378,17 @@ impl Runtime {
         self.store
             .append_observation("sweep", &serde_json::Value::Null, aor::now_ms())?;
         let mut findings = Vec::new();
+        if self.governor().sweep_stale_rules(aor::now_ms()).is_err() {
+            findings.push(Finding::coded(
+                "runtime",
+                Severity::Warn,
+                "rules.sweep_error",
+                "could not sweep stale rules",
+            ));
+        }
         for gate in &self.gates {
             let mut ctx = Ctx {
+                governance: &self.governance,
                 store: &*self.store,
                 artifacts: &*self.artifacts,
                 emitted: Vec::new(),
@@ -392,7 +420,7 @@ impl Runtime {
         };
         Finding::new(
             "runtime",
-            Severity::High,
+            Severity::Warn,
             format!("gate {name} {stage} failed ({code})"),
         )
     }
@@ -492,6 +520,9 @@ mod tests {
     /// MemStore behind Arc so tests can inspect what the runtime wrote.
     struct ArcStore(std::sync::Arc<MemStore>, bool);
     impl Store for ArcStore {
+        fn rule_transaction(&self, op: aor::RuleOperation<'_>) -> Result<()> {
+            self.0.rule_transaction(op)
+        }
         fn append_record(&self, r: &Record) -> Result<i64> {
             self.0.append_record(r)
         }
@@ -628,6 +659,7 @@ mod tests {
                 .any(|f| f.gate == "runtime" && f.message.contains("broken")),
             "gate failure must surface as a runtime finding"
         );
+        assert_eq!(aor::Verdict::of(&findings), aor::Verdict::Warn);
         // a sibling gate still received the event
         assert!(
             store.observation_count() >= 2,
@@ -694,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn close_without_evidence_refuses_through_the_assembly() {
+    fn close_without_evidence_warns_on_through_the_assembly() {
         let (rt, _store) = rt();
         let findings = rt
             .dispatch(&Event::new(
@@ -706,12 +738,12 @@ mod tests {
             .iter()
             .find(|f| f.gate == "close")
             .expect("close gate finding");
-        assert_eq!(close.severity, Severity::High);
+        assert_eq!(close.severity, Severity::Warn);
         assert_eq!(
             close.code.as_deref(),
             Some(aor_close::codes::VERIFICATION_MISSING)
         );
-        assert!(aor::Verdict::of(&findings).refused());
+        assert!(!aor::Verdict::of(&findings).refused());
     }
 
     #[test]
@@ -795,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn close_refuses_ambiguous_missing_and_conflicting_verification_id() {
+    fn close_warns_on_ambiguous_missing_and_conflicting_verification_id() {
         let (rt, _store) = rt();
         let v1 = rt
             .dispatch(&Event::new(
@@ -841,7 +873,7 @@ mod tests {
                 serde_json::json!({ "todo_id": "task-ambig" }),
             ))
             .unwrap();
-        assert!(aor::Verdict::of(&ambig).refused());
+        assert!(!aor::Verdict::of(&ambig).refused());
         assert!(
             ambig
                 .iter()
@@ -889,7 +921,7 @@ mod tests {
                 }),
             ))
             .unwrap();
-        assert!(aor::Verdict::of(&missing).refused());
+        assert!(!aor::Verdict::of(&missing).refused());
         assert!(missing
             .iter()
             .any(|f| f.code.as_deref() == Some(codes::VERIFICATION_NOT_FOUND)));
@@ -905,7 +937,7 @@ mod tests {
                 }),
             ))
             .unwrap();
-        assert!(aor::Verdict::of(&conflict).refused());
+        assert!(!aor::Verdict::of(&conflict).refused());
         assert!(conflict
             .iter()
             .any(|f| f.code.as_deref() == Some(codes::VERIFICATION_CONFLICT)));
@@ -946,12 +978,12 @@ mod tests {
                 serde_json::json!({ "todo_id": "task-fail" }),
             ))
             .unwrap();
-        assert!(aor::Verdict::of(&closed).refused());
+        assert!(!aor::Verdict::of(&closed).refused());
         assert!(
             closed
                 .iter()
                 .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFICATION_NOT_PASSING)),
-            "expected not_passing refusal: {closed:?}"
+            "expected not_passing warning: {closed:?}"
         );
     }
 
@@ -985,7 +1017,7 @@ mod tests {
                 }),
             ))
             .unwrap();
-        assert!(aor::Verdict::of(&closed).refused());
+        assert!(!aor::Verdict::of(&closed).refused());
         assert!(closed
             .iter()
             .any(|f| f.code.as_deref() == Some(aor_close::codes::DIGEST_MISSING)));

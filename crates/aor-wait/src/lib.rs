@@ -74,13 +74,34 @@ impl Gate for WaitGate {
         if event.kind != EventKind::ToolCall {
             return Ok(Vec::new());
         }
+        let governor = ctx.governor();
+        let mut findings = Vec::new();
+        let mut signal =
+            aor::TrajectorySignal::from_event(event, aor::TrajectorySignalKind::ToolExecuted);
+        let mut dynamic = false;
+        if event
+            .detail
+            .get("tool")
+            .or_else(|| event.detail.get("tool_name"))
+            .or_else(|| event.detail.get("command"))
+            .is_some_and(serde_json::Value::is_string)
+        {
+            dynamic = governor.observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
+        }
+        if signal.idle_ms.is_some() {
+            signal.kind = aor::TrajectorySignalKind::IdleSilence;
+            dynamic |= governor.observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
+        }
+        if dynamic {
+            return Ok(findings);
+        }
         let Some(tool) = event.detail.get("tool").and_then(|t| t.as_str()) else {
             return Ok(Vec::new());
         };
         let args = event.detail.get("args").cloned().unwrap_or_default();
         let mut hasher = DefaultHasher::new();
         args.to_string().hash(&mut hasher);
-        let key = format!("wait.{tool}.{:08x}", hasher.finish() as u32);
+        let key = format!("wait.{tool}.{:08x}", hasher.finish() & 0xffff_ffff);
 
         let fired =
             Threshold::new(LIMIT, WINDOW_MS, COOLDOWN_MS).hit(ctx.store(), &key, event.ts_ms)?;

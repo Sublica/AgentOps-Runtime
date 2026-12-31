@@ -84,21 +84,21 @@
 //!
 //! ## Outputs (observe)
 //!
-//! - `exclusive resource conflict: <names>` — `High`,
+//! - `exclusive resource conflict: <names>` — `Warn`,
 //!   [`codes::EXCLUSIVE_CONFLICT`]; names exclusive in the manifest and
 //!   present in both `resources` and `active_leases`.
-//! - `temporary worktree cleanup required: <path> (...)` — `High`,
+//! - `temporary worktree cleanup required: <path> (...)` — `Warn`,
 //!   [`codes::WORKTREE_CLEANUP_REQUIRED`]; a failed or expired sandbox.
 //!   The repair carries the whole teardown plan (path, branch,
 //!   `rollback_to`, force and branch-deletion switches).
 //! - `temporary worktree cleanup incomplete: <path> (residue: ...)` —
-//!   `High`, [`codes::WORKTREE_RESIDUE`]; a cleanup assertion that does
+//!   `Warn`, [`codes::WORKTREE_RESIDUE`]; a cleanup assertion that does
 //!   not prove the directory, branch and dirty state are gone.
 //! - `temporary worktree cleanup verified: <path>` — `Info`,
 //!   [`codes::WORKTREE_CLEAN`]; a cleanup assertion that proves no
 //!   residue.
 //! - `exclusive resource lease expired: <name> (expired <n>ms ago)` —
-//!   `High`, [`codes::LEASE_EXPIRED`]; an exclusive held lease whose
+//!   `Warn`, [`codes::LEASE_EXPIRED`]; an exclusive held lease whose
 //!   `expires_ms` is at or before the evaluation clock. Repairs name the
 //!   resource and deadlines so a host can renew or release it.
 //! - `exclusive resource lease expiring: <name> (<n>ms left)` — `Warn`,
@@ -115,7 +115,7 @@
 //!
 //! Worktree diagnostics come first (leases in `worktrees` order, then
 //! cleanup assertions in `worktree_cleanup` order, deduplicated by path),
-//! followed by lease diagnostics in `active_leases` order. Both High
+//! followed by lease diagnostics in `active_leases` order. Advisory
 //! diagnostics emit a durable `Record`; the conflict/clean finding comes
 //! last. Non-`Dispatch` kinds are ignored. `sweep` is a no-op: resource
 //! state arrives on dispatch events, not in the store.
@@ -569,7 +569,7 @@ fn worktree_diagnostics(
         out.push(WorktreeDiagnostic {
             finding: Finding::coded(
                 "resource",
-                Severity::High,
+                Severity::Warn,
                 codes::WORKTREE_CLEANUP_REQUIRED,
                 format!(
                     "temporary worktree cleanup required: {} ({})",
@@ -619,7 +619,7 @@ fn worktree_diagnostics(
         out.push(WorktreeDiagnostic {
             finding: Finding::coded(
                 "resource",
-                Severity::High,
+                Severity::Warn,
                 codes::WORKTREE_RESIDUE,
                 format!(
                     "temporary worktree cleanup incomplete: {} (residue: {residue})",
@@ -684,7 +684,7 @@ fn lease_diagnostics(
             let overdue_ms = now_ms - expires_ms;
             let finding = Finding::coded(
                 "resource",
-                Severity::High,
+                Severity::Warn,
                 codes::LEASE_EXPIRED,
                 format!(
                     "exclusive resource lease expired: {} (expired {overdue_ms}ms ago)",
@@ -858,7 +858,7 @@ impl Gate for ResourceGate {
         } else {
             findings.push(Finding::coded(
                 "resource",
-                Severity::High,
+                Severity::Warn,
                 codes::EXCLUSIVE_CONFLICT,
                 format!("exclusive resource conflict: {}", names.join(", ")),
             ));
@@ -956,7 +956,7 @@ exclusive = true
     }
 
     #[test]
-    fn dispatch_exclusive_conflict_is_high() {
+    fn dispatch_exclusive_conflict_warns() {
         let mut ctx = make_ctx();
         let ev = dispatch(serde_json::json!({
             "resources": ["db-port"],
@@ -966,7 +966,7 @@ exclusive = true
         let findings = ResourceGate.observe(&ev, &mut ctx).unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].gate, "resource");
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::EXCLUSIVE_CONFLICT));
         assert_eq!(findings[0].message, "exclusive resource conflict: db-port");
     }
@@ -1022,7 +1022,7 @@ exclusive = true
         std::fs::remove_file(&path).unwrap();
 
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].message, "exclusive resource conflict: gpu0");
     }
 
@@ -1087,7 +1087,7 @@ exclusive = true
     }
 
     #[test]
-    fn expired_lease_at_exact_deadline_is_high_with_repairs() {
+    fn expired_lease_at_exact_deadline_warns_with_repairs() {
         let mut ctx = make_ctx();
         let ev = dispatch(serde_json::json!({
             "manifest": MANIFEST,
@@ -1099,7 +1099,7 @@ exclusive = true
 
         assert_eq!(findings.len(), 2);
         let expired = &findings[0];
-        assert_eq!(expired.severity, Severity::High);
+        assert_eq!(expired.severity, Severity::Warn);
         assert_eq!(expired.code.as_deref(), Some(codes::LEASE_EXPIRED));
         assert_eq!(
             expired.message,
@@ -1118,7 +1118,7 @@ exclusive = true
 
         assert_eq!(ctx.emitted.len(), 1);
         assert_eq!(ctx.emitted[0].gate, "resource");
-        assert_eq!(ctx.emitted[0].severity, Severity::High);
+        assert_eq!(ctx.emitted[0].severity, Severity::Warn);
         assert_eq!(
             ctx.emitted[0].summary,
             "resource lease expired: db-port (0ms overdue)"
@@ -1210,7 +1210,7 @@ exclusive = true
         }));
         let findings = ResourceGate.observe(&ev, &mut ctx).unwrap();
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::EXCLUSIVE_CONFLICT));
         assert_eq!(findings[0].message, "exclusive resource conflict: db-port");
         assert!(ctx.emitted.is_empty());
@@ -1354,7 +1354,7 @@ exclusive = true
             .unwrap();
         assert_eq!(first.len(), 2);
         let cleanup = &first[0];
-        assert_eq!(cleanup.severity, Severity::High);
+        assert_eq!(cleanup.severity, Severity::Warn);
         assert_eq!(
             cleanup.code.as_deref(),
             Some(codes::WORKTREE_CLEANUP_REQUIRED)
@@ -1428,7 +1428,7 @@ exclusive = true
     }
 
     #[test]
-    fn worktree_cleanup_residue_is_high_with_a_repair_plan() {
+    fn worktree_cleanup_residue_warns_with_a_repair_plan() {
         let mut ctx = make_ctx();
         let ev = dispatch(serde_json::json!({
             "manifest": MANIFEST,
@@ -1445,7 +1445,7 @@ exclusive = true
         let findings = ResourceGate.observe(&ev, &mut ctx).unwrap();
         assert_eq!(findings.len(), 2);
         let residue = &findings[0];
-        assert_eq!(residue.severity, Severity::High);
+        assert_eq!(residue.severity, Severity::Warn);
         assert_eq!(residue.code.as_deref(), Some(codes::WORKTREE_RESIDUE));
         assert_eq!(
             residue.message,
@@ -1487,7 +1487,7 @@ exclusive = true
         assert_eq!(findings[0].code.as_deref(), Some(codes::WORKTREE_CLEAN));
         assert_eq!(findings[1].code.as_deref(), Some(codes::CLEAN));
         assert!(ctx.emitted.is_empty());
-        assert!(!findings.iter().any(|f| f.severity == Severity::High));
+        assert!(!findings.iter().any(|f| f.severity == Severity::Warn));
     }
 
     #[test]
@@ -1504,7 +1504,7 @@ exclusive = true
             "now_ms": 1_000,
         }));
         let findings = ResourceGate.observe(&ev, &mut ctx).unwrap();
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(findings[0].code.as_deref(), Some(codes::WORKTREE_RESIDUE));
         assert_eq!(
             findings[0].message,
@@ -1548,7 +1548,7 @@ exclusive = true
             .iter()
             .find(|f| f.code.as_deref() == Some(codes::WORKTREE_RESIDUE))
             .expect("residue finding");
-        assert_eq!(residue.severity, Severity::High);
+        assert_eq!(residue.severity, Severity::Warn);
         assert!(residue.message.contains("residue: branch"));
         // The repair names the lease branch so the host can actually delete it.
         assert_eq!(
@@ -1682,7 +1682,7 @@ exclusive = true
                 &mut ctx,
             )
             .unwrap();
-        assert_eq!(expiry[0].severity, Severity::High);
+        assert_eq!(expiry[0].severity, Severity::Warn);
         assert_eq!(
             expiry[0].code.as_deref(),
             Some(codes::WORKTREE_CLEANUP_REQUIRED)

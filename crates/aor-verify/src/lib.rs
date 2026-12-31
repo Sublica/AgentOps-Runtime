@@ -9,13 +9,13 @@
 //!
 //! - `command` (string, **required**): the verification command about to
 //!   run. Missing or non-string → a `Warn` finding and nothing else.
-//!   Present but empty → a `High` rejection (no substantive check).
+//!   Present but empty → a `Warn` rejection (no substantive check).
 //! - `task` (string, default `"default"`): work-item id; scopes the
 //!   full-regression counter key `verify.full.<task>` (24 h window).
 //! - `head_sha` (string, optional): commit the run validates. Must be a
 //!   7–64 character hexadecimal git object id when supplied.
 //! - `result` (string, optional): outcome vocabulary owned by the host
-//!   (`"pass"`, `"fail"`, ...); stored verbatim, never interpreted here.
+//!   (`"pass"`, `"fail"`, ...); drives session resolution and failure signals.
 //!
 //! When both `head_sha` and `result` are present, a [`VerifyEvidence`]
 //! artifact is written as `verify/<task>-<lowercase head_sha>.json` and a [`Record`]
@@ -24,11 +24,10 @@
 //! binds by artifact id plus [`VerifyEvidence::digest`].
 //!
 //! A claimed binding must be complete. Supplying `head_sha` without
-//! `result`, or `result` without `head_sha`, is a `High` finding with a
+//! `result`, or `result` without `head_sha`, is a `Warn` finding with a
 //! stable [`codes`] value and no evidence artifact: half a binding is
 //! not proof. A malformed `head_sha` or an empty `result` is likewise
-//! rejected. Gates still never block — `High` folds to `Verdict::Refuse`
-//! and the host channel owns fail-closed execution.
+//! rejected as evidence. The workflow verdict remains advisory.
 //!
 //! ## Full vs targeted
 //!
@@ -55,8 +54,7 @@ use aor::{
     GateContext, GateDescriptor, Profile, ProfileState, Record, Result, Severity,
 };
 
-/// Stable machine-readable codes carried by verify findings. A `High`
-/// with one of these codes folds to `Verdict::Refuse` at the host.
+/// Stable machine-readable codes carried by verify findings. Evidence gaps are advisory.
 pub mod codes {
     pub const COMMAND_MISSING: &str = "verify.command_missing";
     pub const COMMAND_EMPTY: &str = "verify.command_empty";
@@ -293,21 +291,57 @@ impl Gate for VerifyGate {
         if event.kind != EventKind::Verify {
             return Ok(Vec::new());
         }
+        let mut findings = Vec::new();
+        if let Some(result) = event
+            .detail
+            .get("result")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let governor = ctx.governor();
+            let mut signal = aor::TrajectorySignal::from_event(
+                event,
+                aor::TrajectorySignalKind::VerificationFailed,
+            );
+            if aor::verification_passed(result) {
+                governor.record_turn_resolution_at(
+                    &signal.workspace_scope,
+                    &signal.session_key,
+                    true,
+                    event.detail.get("turn_seq").and_then(|v| v.as_u64()),
+                )?;
+            } else {
+                if signal.fingerprint.is_none() {
+                    signal.fingerprint = Some(aor::sha256_hex(
+                        format!(
+                            "{}\n{result}",
+                            signal.subject.as_deref().unwrap_or_default()
+                        )
+                        .as_bytes(),
+                    ));
+                }
+                governor.observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
+                signal.kind = aor::TrajectorySignalKind::RepeatedFailureFingerprint;
+                governor.observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
+            }
+        }
         let Some(command) = event.detail.get("command").and_then(|c| c.as_str()) else {
-            return Ok(vec![Finding::coded(
+            findings.push(Finding::coded(
                 DESCRIPTOR.name,
                 Severity::Warn,
                 codes::COMMAND_MISSING,
                 "verify event missing detail.command",
-            )]);
+            ));
+            return Ok(findings);
         };
         if command.trim().is_empty() {
-            return Ok(vec![Finding::coded(
+            findings.push(Finding::coded(
                 DESCRIPTOR.name,
-                Severity::High,
+                Severity::Warn,
                 codes::COMMAND_EMPTY,
                 "verify event has an empty command — no substantive check",
-            )]);
+            ));
+            return Ok(findings);
         }
         let task = event
             .detail
@@ -315,8 +349,6 @@ impl Gate for VerifyGate {
             .and_then(|t| t.as_str())
             .filter(|t| !t.trim().is_empty())
             .unwrap_or("default");
-        let mut findings = Vec::new();
-
         match classify(command) {
             VerifyClass::Targeted => findings.push(Finding::coded(
                 DESCRIPTOR.name,
@@ -362,7 +394,7 @@ impl Gate for VerifyGate {
                 let Some(head_sha) = head_value.as_str() else {
                     findings.push(Finding::coded(
                         DESCRIPTOR.name,
-                        Severity::High,
+                        Severity::Warn,
                         codes::HEAD_INVALID,
                         "verify evidence head_sha must be a hexadecimal string",
                     ));
@@ -371,7 +403,7 @@ impl Gate for VerifyGate {
                 let Some(result) = result_value.as_str() else {
                     findings.push(Finding::coded(
                         DESCRIPTOR.name,
-                        Severity::High,
+                        Severity::Warn,
                         codes::RESULT_INVALID,
                         "verify evidence result must be a non-empty string",
                     ));
@@ -380,14 +412,14 @@ impl Gate for VerifyGate {
                 if !valid_head_sha(head_sha) {
                     findings.push(Finding::coded(
                         DESCRIPTOR.name,
-                        Severity::High,
+                        Severity::Warn,
                         codes::HEAD_INVALID,
                         format!("verify evidence head_sha is not a 7–64 character hex object id: {head_sha}"),
                     ));
                 } else if result.trim().is_empty() {
                     findings.push(Finding::coded(
                         DESCRIPTOR.name,
-                        Severity::High,
+                        Severity::Warn,
                         codes::RESULT_INVALID,
                         "verify evidence result is empty",
                     ));
@@ -399,14 +431,15 @@ impl Gate for VerifyGate {
                         result: result.to_string(),
                         ts_ms: event.ts_ms,
                     };
-                    let digest = evidence.digest();
+                    let encoded = evidence.to_json()?;
+                    let digest = aor::sha256_hex(encoded.as_bytes());
                     let artifact = ctx.artifacts().write(
                         &format!(
                             "verify/{}-{}.json",
                             safe_component(task),
                             head_sha.to_ascii_lowercase()
                         ),
-                        evidence.to_json().as_bytes(),
+                        encoded.as_bytes(),
                     )?;
                     let verification_id = verification_id_for_digest(&digest);
                     let evidence_ref = EvidenceRef::new(artifact.clone(), Some(digest.clone()));
@@ -452,7 +485,7 @@ impl Gate for VerifyGate {
                 };
                 findings.push(Finding::coded(
                     DESCRIPTOR.name,
-                    Severity::High,
+                    Severity::Warn,
                     code,
                     message,
                 ));
@@ -474,7 +507,7 @@ impl Gate for VerifyGate {
                 };
                 findings.push(Finding::coded(
                     DESCRIPTOR.name,
-                    Severity::High,
+                    Severity::Warn,
                     code,
                     message,
                 ));
@@ -604,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_command_is_a_high_rejection() {
+    fn empty_command_warns() {
         let gate = VerifyGate::new();
         let mut ctx = TestContext::new(MemStore::new(), MemArtifacts::new());
         for command in ["", "   "] {
@@ -622,9 +655,9 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(f.len(), 1);
-            assert_eq!(f[0].severity, Severity::High);
+            assert_eq!(f[0].severity, Severity::Warn);
             assert_eq!(f[0].code.as_deref(), Some(codes::COMMAND_EMPTY));
-            assert!(aor::Verdict::of(&f).refused());
+            assert!(!aor::Verdict::of(&f).refused());
         }
         assert!(ctx.emitted.is_empty());
     }
@@ -736,7 +769,7 @@ mod tests {
         assert_eq!(parsed.result, "pass");
         assert_eq!(parsed.ts_ms, 42);
         // The digest a close request declares covers exactly these bytes.
-        let expected_digest = parsed.digest();
+        let expected_digest = parsed.digest().unwrap();
         assert_eq!(aor::sha256_hex(&bytes), expected_digest);
         // Record summary retains the full digest for unambiguous resolution.
         assert!(rec.summary.contains(&expected_digest));
@@ -796,10 +829,10 @@ mod tests {
             let f = gate.observe(&ev(detail, 1), &mut ctx).unwrap();
             let rejection = f
                 .iter()
-                .find(|f| f.severity == Severity::High)
+                .find(|f| f.severity == Severity::Warn && f.code.as_deref() == Some(code))
                 .expect("half binding rejected");
             assert_eq!(rejection.code.as_deref(), Some(code));
-            assert!(aor::Verdict::of(&f).refused());
+            assert!(!aor::Verdict::of(&f).refused());
         }
         assert!(ctx.emitted.is_empty());
     }
@@ -829,10 +862,10 @@ mod tests {
             let f = gate.observe(&ev(detail, 1), &mut ctx).unwrap();
             let rejection = f
                 .iter()
-                .find(|f| f.severity == Severity::High)
+                .find(|f| f.severity == Severity::Warn && f.code.as_deref() == Some(code))
                 .unwrap_or_else(|| panic!("expected rejection for {code}"));
             assert_eq!(rejection.code.as_deref(), Some(code));
-            assert!(aor::Verdict::of(&f).refused());
+            assert!(!aor::Verdict::of(&f).refused());
         }
         assert!(ctx.emitted.is_empty());
     }

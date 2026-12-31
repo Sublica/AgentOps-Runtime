@@ -16,6 +16,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+mod rules;
+
 struct Migration {
     sql: &'static str,
     check: &'static str,
@@ -37,6 +39,11 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/index_trace.sql"),
         check: "SELECT trace_id FROM records INDEXED BY idx_records_trace_ts LIMIT 0",
     },
+    Migration {
+        sql:include_str!("migrations/add_runtime_rules.sql"),
+        check:"SELECT runtime_rules.record, workspace_priors.record, evolution_strikes.record, trajectory_signals.record
+               FROM runtime_rules, workspace_priors, evolution_strikes INDEXED BY idx_strikes_rule, trajectory_signals INDEXED BY idx_trajectory_session LIMIT 0",
+    },
 ];
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -56,6 +63,9 @@ impl SqliteStore {
     /// an ephemeral database.
     pub fn open(path: impl AsRef<Path>) -> aor::Result<SqliteStore> {
         let path = path.as_ref();
+        if path != Path::new(":memory:") {
+            aor::fs::ensure_external_data_path(path)?;
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(err)?;
@@ -207,7 +217,14 @@ fn revision(conn: &Connection) -> aor::Result<usize> {
 }
 
 fn migrate(conn: &mut Connection) -> aor::Result<()> {
-    if revision(conn)? == MIGRATIONS.len() {
+    let current = revision(conn)?;
+    // A stale header may coexist with a partially restored schema. Check the
+    // starting revision before advancing, including its required indexes.
+    for (index, step) in MIGRATIONS.iter().take(current).enumerate() {
+        conn.prepare(step.check)
+            .map_err(|e| Error::msg(format!("migration {} schema mismatch: {e}", index + 1)))?;
+    }
+    if current == MIGRATIONS.len() {
         return Ok(());
     }
     loop {
@@ -304,6 +321,14 @@ fn query_limit(limit: usize) -> aor::Result<i64> {
 }
 
 impl Store for SqliteStore {
+    fn rule_transaction(&self, op: aor::RuleOperation<'_>) -> aor::Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        op(&mut rules::RuleRows(&tx))?;
+        tx.commit().map_err(err)
+    }
     fn append_record(&self, r: &Record) -> aor::Result<i64> {
         let conn = self.lock()?;
         let channel = r.channel.as_ref().map(channel_to).transpose()?;
@@ -890,7 +915,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, MIGRATIONS.len() as i64);
+        assert_eq!(version, i64::try_from(MIGRATIONS.len()).unwrap());
     }
 
     #[test]
@@ -967,6 +992,16 @@ mod tests {
     }
 
     #[test]
+    fn runtime_schema_requires_both_indexes() {
+        let (_dir, path) = db_path();
+        drop(SqliteStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP INDEX idx_trajectory_session")
+            .unwrap();
+        assert!(SqliteStore::open(&path).is_err());
+    }
+
+    #[test]
     fn migration_is_idempotent() {
         let (_dir, path) = db_path();
         let store = SqliteStore::open(&path).unwrap();
@@ -981,13 +1016,13 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, MIGRATIONS.len() as i64);
+        assert_eq!(version, i64::try_from(MIGRATIONS.len()).unwrap());
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(applied, MIGRATIONS.len() as i64);
+        assert_eq!(applied, i64::try_from(MIGRATIONS.len()).unwrap());
     }
 }
 
@@ -1085,7 +1120,7 @@ mod chain_tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        let forged = chain_hash(&prev2, ts2 as u64, &kind2, "{\"i\":9}");
+        let forged = chain_hash(&prev2, u64::try_from(ts2).unwrap(), &kind2, "{\"i\":9}");
         conn.execute(
             "UPDATE observations SET detail = ?1, hash = ?2 WHERE id = 2",
             params!["{\"i\":9}", forged],

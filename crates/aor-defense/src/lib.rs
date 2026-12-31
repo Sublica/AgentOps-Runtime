@@ -113,7 +113,22 @@ impl Gate for DefenseGate {
         let bytes = serde_json::to_vec(&evidence).map_err(|e| aor::Error::msg(e.to_string()))?;
         let digest = sha256_hex(&bytes);
         let name = format!("defense/{stem}-{digest:.16}.json");
-        let artifact = ctx.artifacts().write(&name, &bytes)?;
+        let artifact = match ctx.artifacts().write(&name, &bytes) {
+            Ok(id) => id,
+            // Losing the evidence sink must never downgrade an identified threat.
+            Err(_) if evidence.verdict.refused() => {
+                return Ok(vec![
+                    finding,
+                    Finding::coded(
+                        DESCRIPTOR.name,
+                        Severity::Warn,
+                        "defense.evidence_unavailable",
+                        "Could not persist defense evidence",
+                    ),
+                ])
+            }
+            Err(error) => return Err(error),
+        };
         ctx.emit(Record {
             id: 0,
             ts_ms: event.ts_ms,

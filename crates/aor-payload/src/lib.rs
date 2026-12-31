@@ -17,11 +17,10 @@
 //!
 //! The estimate is the byte length of `serde_json::to_string(&detail)`
 //! (see [`estimate_bytes`]). Payloads over [`WARN_BYTES`] produce a Warn
-//! finding, over [`HIGH_BYTES`] a High finding — message
+//! finding, over [`HIGH_BYTES`] a Warn finding — message
 //! `"payload ~<size>B exceeds <budget>B — split task or window reads"` —
 //! plus an emitted `Record` (`"payload <size>B over <level> budget"`).
-//! Under budget the gate stays silent. The gate never blocks — the
-//! managed-dispatch adapter owns the fail-closed dispatch decision.
+//! Both size tiers are advisory. Under budget the gate stays silent.
 //!
 //! ## Structured repair payload
 //!
@@ -51,7 +50,7 @@ pub mod codes {
 
 /// Serialized payload size at which the gate warns.
 pub const WARN_BYTES: usize = 64 * 1024;
-/// Serialized payload size at which the gate escalates to High.
+/// Serialized payload size at which the gate reports the larger budget tier.
 pub const HIGH_BYTES: usize = 256 * 1024;
 
 /// Declared coverage: the size budget applies identically on
@@ -86,10 +85,10 @@ impl Gate for PayloadGate {
             return Ok(Vec::new());
         }
         let size = estimate_bytes(&event.detail);
-        let (severity, budget, level) = if size > HIGH_BYTES {
-            (Severity::High, HIGH_BYTES, "high")
+        let (budget, level) = if size > HIGH_BYTES {
+            (HIGH_BYTES, "high")
         } else if size > WARN_BYTES {
-            (Severity::Warn, WARN_BYTES, "warn")
+            (WARN_BYTES, "warn")
         } else {
             return Ok(Vec::new());
         };
@@ -104,14 +103,14 @@ impl Gate for PayloadGate {
             ts_ms: event.ts_ms,
             gate: DESCRIPTOR.name.to_string(),
             channel: None,
-            severity,
+            severity: Severity::Warn,
             summary: format!("payload {size}B over {level} budget"),
             artifact: None,
             trace_id: None,
         });
         Ok(vec![Finding::coded(
             DESCRIPTOR.name,
-            severity,
+            Severity::Warn,
             codes::BUDGET_EXCEEDED,
             message,
         )
@@ -237,13 +236,13 @@ mod tests {
         assert!(size > HIGH_BYTES);
         let findings = gate.observe(&ev, &mut ctx).unwrap();
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert_eq!(
             findings[0].message,
             format!("payload ~{size}B exceeds {HIGH_BYTES}B — split task or window reads")
         );
         assert_eq!(ctx.emitted.len(), 1);
-        assert_eq!(ctx.emitted[0].severity, Severity::High);
+        assert_eq!(ctx.emitted[0].severity, Severity::Warn);
         assert_eq!(
             ctx.emitted[0].summary,
             format!("payload {size}B over high budget")
@@ -320,7 +319,7 @@ mod tests {
         assert_eq!(still_warn[0].severity, Severity::Warn);
 
         let high = gate.observe(&dispatch(over_high), &mut ctx).unwrap();
-        assert_eq!(high[0].severity, Severity::High);
+        assert_eq!(high[0].severity, Severity::Warn);
         assert_eq!(ctx.emitted.len(), 3);
     }
 
@@ -367,7 +366,7 @@ mod tests {
         let mut ctx = ctx();
         let ev = dispatch(sized_detail(HIGH_BYTES + 1));
         let finding = gate.observe(&ev, &mut ctx).unwrap().remove(0);
-        assert_eq!(finding.severity, Severity::High);
+        assert_eq!(finding.severity, Severity::Warn);
         assert_eq!(finding.repairs[0].params["tier"], "high");
         assert_eq!(finding.repairs[0].params["budget_bytes"], HIGH_BYTES);
     }

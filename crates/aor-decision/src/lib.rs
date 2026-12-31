@@ -12,9 +12,9 @@
 //!   from the [`aor::ArtifactSink`]; a missing artifact warns.
 //! - `memo_sha256` (string): sha256 hex the caller declares for the memo
 //!   artifact bytes. The gate recomputes the digest over the stored
-//!   bytes — a mismatch yields a `High` "content drifted" finding, a
+//!   bytes — a mismatch yields a `Warn` "content drifted" finding, a
 //!   match yields `Info` plus an emitted record. A `memo_id` declared
-//!   without `memo_sha256` cannot be verified and also rates `High`.
+//!   without `memo_sha256` cannot be verified and also rates `Warn`.
 //! - `requires_memo` (bool): the host marks this decision context as
 //!   memo-mandatory. `true` with no `memo_id` warns — the decision is
 //!   travelling without its memo.
@@ -143,7 +143,7 @@ impl Gate for DecisionGate {
                 Some(_) => {
                     let mut finding = Finding::new(
                         "decision",
-                        Severity::High,
+                        Severity::Warn,
                         format!("memo content drifted from declared digest: {name}"),
                     );
                     finding.artifact = Some(name);
@@ -152,7 +152,7 @@ impl Gate for DecisionGate {
                 None => {
                     let mut finding = Finding::new(
                         "decision",
-                        Severity::High,
+                        Severity::Warn,
                         format!("memo digest not declared — cannot verify: {name}"),
                     );
                     finding.artifact = Some(name);
@@ -205,7 +205,7 @@ mod tests {
         );
         let findings = DecisionGate.observe(&event, &mut ctx).unwrap();
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity, Severity::Warn);
         assert!(findings[0].message.contains("drifted"));
         assert!(ctx.emitted.is_empty());
     }

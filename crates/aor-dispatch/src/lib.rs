@@ -21,7 +21,7 @@
 //! (`"dispatch contract missing: <field>"`). A complete contract produces
 //! one Info finding (`"dispatch contract complete"`) plus an emitted
 //! `Record` (`"contract ok: <n> write paths"`). The gate never blocks —
-//! the managed-dispatch adapter calls [`missing_fields`] to fail closed.
+//! hosts can project [`missing_fields`] as a correction checklist.
 
 use aor::{
     Enforcement, Event, EventKind, Finding, Gate, GateContext, GateDescriptor, Profile,
@@ -29,7 +29,7 @@ use aor::{
 };
 
 /// Declared coverage: dispatch-contract validation runs identically on
-/// the managed-dispatch channel (fail-closed adapter) and the hook-observe
+/// the managed-dispatch channel and the hook-observe
 /// channel.
 const PROFILES: &[Profile] = &[
     Profile::new(Enforcement::ManagedDispatch, ProfileState::Implemented),
@@ -55,21 +55,34 @@ impl Gate for DispatchGate {
     }
 
     fn observe(&self, event: &Event, ctx: &mut dyn GateContext) -> Result<Vec<Finding>> {
-        if event.kind != EventKind::Dispatch {
+        if !matches!(event.kind, EventKind::Dispatch | EventKind::ToolCall) {
             return Ok(Vec::new());
+        }
+        let mut findings = Vec::new();
+        if let Some(kind) = created_kind(&event.detail) {
+            let mut signal = aor::TrajectorySignal::from_event(
+                event,
+                aor::TrajectorySignalKind::ModuleOrSchemaCreated,
+            );
+            if let Some(detail) = signal.detail.as_object_mut() {
+                detail.insert("artifact_kind".into(), kind.into());
+            }
+            ctx.governor()
+                .observe_inferred(event, &signal, DESCRIPTOR.name, &mut findings)?;
+        }
+        if event.kind == EventKind::ToolCall {
+            return Ok(findings);
         }
         let missing = missing_fields(&event.detail);
         if !missing.is_empty() {
-            return Ok(missing
-                .iter()
-                .map(|field| {
-                    Finding::new(
-                        DESCRIPTOR.name,
-                        Severity::Warn,
-                        format!("dispatch contract missing: {field}"),
-                    )
-                })
-                .collect());
+            findings.extend(missing.iter().map(|field| {
+                Finding::new(
+                    DESCRIPTOR.name,
+                    Severity::Warn,
+                    format!("dispatch contract missing: {field}"),
+                )
+            }));
+            return Ok(findings);
         }
         let write_paths = event
             .detail
@@ -86,17 +99,43 @@ impl Gate for DispatchGate {
             artifact: None,
             trace_id: None,
         });
-        Ok(vec![Finding::new(
+        findings.push(Finding::new(
             DESCRIPTOR.name,
             Severity::Info,
             "dispatch contract complete",
-        )])
+        ));
+        Ok(findings)
     }
 }
 
+// Only structured creation reports count. Never infer intent from source or file names.
+fn created_kind(detail: &serde_json::Value) -> Option<&'static str> {
+    let field = |k: &str| detail.get(k).and_then(serde_json::Value::as_str);
+    ["module", "crate", "schema", "table"]
+        .into_iter()
+        .find(|kind| {
+            let key = format!("{kind}_created");
+            let created = format!("created_{kind}");
+            let create = format!("create_{kind}");
+            [&key, &created].iter().any(|k| {
+                detail.get(*k).is_some_and(|v| {
+                    v == true || v.as_str().is_some_and(|s| !s.is_empty()) || v.is_object()
+                })
+            }) || field("created") == Some(*kind)
+                || (field("artifact_kind") == Some(*kind)
+                    && (detail.get("created").is_none_or(|v| v != false)
+                        && field("operation")
+                            .or_else(|| field("action"))
+                            .is_none_or(|op| matches!(op, "create" | "created"))))
+                || ["event", "operation", "action", "tool"]
+                    .iter()
+                    .filter_map(|k| field(k))
+                    .any(|s| s == key || s == create)
+        })
+}
+
 /// Names of the required contract fields missing from `detail`, in
-/// contract order. Pure check shared with the managed-dispatch adapter, which fails
-/// closed when this returns non-empty.
+/// contract order. Shared with the managed-dispatch adapter.
 pub fn missing_fields(detail: &serde_json::Value) -> Vec<&'static str> {
     let mut missing = Vec::new();
     if !non_empty_str(detail.get("completion_channel")) {

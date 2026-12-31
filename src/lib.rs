@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod rules;
+pub use rules::*;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -36,7 +39,7 @@ impl std::error::Error for Error {}
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -222,14 +225,15 @@ fn serialize_command<S: serde::Serializer>(
 
 impl VerificationEvidence {
     /// Canonical JSON form written to the artifact sink.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("VerificationEvidence is infallibly serializable")
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self)
+            .map_err(|e| Error::msg(format!("serialize verification evidence: {e}")))
     }
 
     /// Lowercase hex sha256 of the canonical JSON — what a close request
     /// declares as the evidence digest.
-    pub fn digest(&self) -> String {
-        sha256_hex(self.to_json().as_bytes())
+    pub fn digest(&self) -> Result<String> {
+        Ok(sha256_hex(self.to_json()?.as_bytes()))
     }
 
     /// Whether the recorded outcome counts as a passing check.
@@ -344,7 +348,9 @@ impl Event {
         if matches!(
             self.kind,
             EventKind::Dispatch | EventKind::ToolCall | EventKind::Verify
-        ) {
+        ) || self.detail.get("trajectory_signal").is_some()
+            || self.detail.get("rule_feedback").is_some()
+        {
             let input = self.detail.to_string();
             if credential_marker(&input) {
                 return std::borrow::Cow::Owned(serde_json::json!({
@@ -430,6 +436,8 @@ pub struct Finding {
     /// Empty when the finding is informational or has no mechanical fix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repairs: Vec<Repair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive: Option<Box<RuntimeDirective>>,
 }
 
 impl Finding {
@@ -443,6 +451,7 @@ impl Finding {
             evidence: None,
             verification_id: None,
             repairs: Vec::new(),
+            directive: None,
         }
     }
 
@@ -504,13 +513,13 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// Worst-severity fold: any `High` finding refuses, `Warn` warns.
+    /// Only a high-severity defense finding can refuse an operation.
     pub fn of(findings: &[Finding]) -> Self {
         findings
             .iter()
             .fold(Verdict::Allow, |v, f| match f.severity {
-                Severity::High => Verdict::Refuse,
-                Severity::Warn if v == Verdict::Allow => Verdict::Warn,
+                Severity::High if f.gate == "defense" => Verdict::Refuse,
+                Severity::Warn | Severity::High if v == Verdict::Allow => Verdict::Warn,
                 _ => v,
             })
     }
@@ -581,6 +590,28 @@ pub struct MemoryEntry {
 /// production implementation (`aor-store`); `mem::MemStore` serves tests
 /// and dry runs.
 pub trait Store: Send + Sync {
+    /// Apply an atomic rule, signal, strike and prior update. Do not reenter the store.
+    fn rule_transaction(&self, operation: RuleOperation<'_>) -> Result<()>;
+    fn runtime_rules(&self, scope: Option<&str>) -> Result<Vec<RuntimeRuleRecord>> {
+        rules::transaction(self, |db| db.rules(scope))
+    }
+    fn session_strikes(&self, scope: &str, session: &str) -> Result<Vec<SessionStrikeState>> {
+        rules::transaction(self, |db| db.strikes(scope, session))
+    }
+    fn trajectory_tail(
+        &self,
+        scope: &str,
+        session: &str,
+        limit: usize,
+    ) -> Result<Vec<TrajectorySignal>> {
+        rules::transaction(self, |db| db.trajectory_tail(scope, session, limit))
+    }
+    fn workspace_priors(&self, scope: Option<&str>) -> Result<Vec<WorkspacePrior>> {
+        rules::transaction(self, |db| db.priors(scope))
+    }
+    fn upsert_prior(&self, prior: &WorkspacePrior) -> Result<()> {
+        rules::transaction(self, |db| db.put_prior(prior))
+    }
     fn append_record(&self, r: &Record) -> Result<i64>;
     fn records(&self, gate: Option<&str>, limit: usize) -> Result<Vec<Record>>;
 
@@ -670,6 +701,9 @@ impl Threshold {
 
 /// Services the runtime hands a gate during `observe`/`sweep`.
 pub trait GateContext {
+    fn governor(&self) -> RuleGovernor<'_> {
+        RuleGovernor::new(self.store())
+    }
     fn store(&self) -> &dyn Store;
     fn artifacts(&self) -> &dyn ArtifactSink;
     /// Queue a record for the runtime to persist after the gate returns.
@@ -710,6 +744,7 @@ pub mod mem {
     /// newest-first, matching `aor-store` semantics.
     #[derive(Default)]
     pub struct MemStore {
+        rules: Mutex<MemoryRules>,
         state: Mutex<State>,
     }
 
@@ -725,13 +760,111 @@ pub mod mem {
         }
     }
 
+    #[derive(Default, Clone)]
+    struct MemoryRules {
+        rules: std::collections::BTreeMap<(String, String), RuntimeRuleRecord>,
+        strikes: std::collections::BTreeMap<(String, String, String, String), SessionStrikeState>,
+        priors: std::collections::BTreeMap<(String, String), WorkspacePrior>,
+        signals: Vec<TrajectorySignal>,
+    }
+    impl RuleStorage for MemoryRules {
+        fn rules(&self, scope: Option<&str>) -> Result<Vec<RuntimeRuleRecord>> {
+            Ok(self
+                .rules
+                .values()
+                .filter(|r| scope.is_none_or(|s| r.spec.scope().is_empty() || r.spec.scope() == s))
+                .cloned()
+                .collect())
+        }
+        fn put_rule(&mut self, r: &RuntimeRuleRecord) -> Result<()> {
+            self.rules
+                .insert((r.spec.scope().into(), r.spec.id.clone()), r.clone());
+            Ok(())
+        }
+        fn strikes(&self, scope: &str, session: &str) -> Result<Vec<SessionStrikeState>> {
+            Ok(self
+                .strikes
+                .values()
+                .filter(|s| s.workspace_scope == scope && s.session_key == session)
+                .cloned()
+                .collect())
+        }
+        fn put_strikes(&mut self, s: &SessionStrikeState) -> Result<()> {
+            self.strikes.insert(
+                (
+                    s.workspace_scope.clone(),
+                    s.session_key.clone(),
+                    s.rule_scope.clone(),
+                    s.rule_id.clone(),
+                ),
+                s.clone(),
+            );
+            Ok(())
+        }
+        fn clear_strikes(&mut self, scope: &str, id: &str) -> Result<()> {
+            self.strikes
+                .retain(|_, s| s.rule_scope != scope || s.rule_id != id);
+            Ok(())
+        }
+        fn append_signal(&mut self, s: &TrajectorySignal) -> Result<()> {
+            self.signals.push(s.clone());
+            Ok(())
+        }
+        fn trajectory_tail(
+            &self,
+            scope: &str,
+            session: &str,
+            limit: usize,
+        ) -> Result<Vec<TrajectorySignal>> {
+            let mut tail: Vec<_> = self
+                .signals
+                .iter()
+                .rev()
+                .filter(|s| s.workspace_scope == scope && s.session_key == session)
+                .take(limit)
+                .cloned()
+                .collect();
+            tail.reverse();
+            Ok(tail)
+        }
+        fn priors(&self, scope: Option<&str>) -> Result<Vec<WorkspacePrior>> {
+            Ok(self
+                .priors
+                .values()
+                .filter(|p| scope.is_none_or(|s| p.workspace_scope == s))
+                .cloned()
+                .collect())
+        }
+        fn put_prior(&mut self, p: &WorkspacePrior) -> Result<()> {
+            self.priors
+                .insert((p.workspace_scope.clone(), p.key.clone()), p.clone());
+            Ok(())
+        }
+    }
     impl Store for MemStore {
+        fn rule_transaction(&self, op: RuleOperation<'_>) -> Result<()> {
+            let mut state = self.rules.lock().map_err(|e| Error::msg(e.to_string()))?;
+            // Signals are append-only. Roll them back by length without copying the log.
+            let signals = std::mem::take(&mut state.signals);
+            let len = signals.len();
+            let mut staged = MemoryRules {
+                signals,
+                ..state.clone()
+            };
+            if let Err(error) = op(&mut staged) {
+                staged.signals.truncate(len);
+                state.signals = staged.signals;
+                return Err(error);
+            }
+            *state = staged;
+            Ok(())
+        }
         fn append_record(&self, r: &Record) -> Result<i64> {
             let mut s = self.state.lock().map_err(|e| Error::msg(e.to_string()))?;
             let mut r = r.clone();
-            r.id = s.records.len() as i64 + 1;
+            r.id = i64::try_from(s.records.len()).map_err(|e| Error::msg(e.to_string()))? + 1;
             s.records.push(r);
-            Ok(s.records.len() as i64)
+            i64::try_from(s.records.len()).map_err(|e| Error::msg(e.to_string()))
         }
 
         fn records(&self, gate: Option<&str>, limit: usize) -> Result<Vec<Record>> {
@@ -765,7 +898,7 @@ pub mod mem {
             let mut s = self.state.lock().map_err(|e| Error::msg(e.to_string()))?;
             s.observations
                 .push((ts_ms, kind.to_string(), detail.clone()));
-            Ok(s.observations.len() as i64)
+            i64::try_from(s.observations.len()).map_err(|e| Error::msg(e.to_string()))
         }
 
         fn counter_hit(&self, key: &str, ts_ms: u64) -> Result<()> {
@@ -776,10 +909,13 @@ pub mod mem {
 
         fn counter_count(&self, key: &str, since_ms: u64) -> Result<u64> {
             let s = self.state.lock().map_err(|e| Error::msg(e.to_string()))?;
-            Ok(s.counters
-                .iter()
-                .filter(|(k, ts)| k == key && *ts >= since_ms)
-                .count() as u64)
+            u64::try_from(
+                s.counters
+                    .iter()
+                    .filter(|(k, ts)| k == key && *ts >= since_ms)
+                    .count(),
+            )
+            .map_err(|e| Error::msg(e.to_string()))
         }
 
         fn upsert_todo(&self, t: &Todo) -> Result<()> {
@@ -804,9 +940,9 @@ pub mod mem {
         fn append_memory(&self, m: &MemoryEntry) -> Result<i64> {
             let mut s = self.state.lock().map_err(|e| Error::msg(e.to_string()))?;
             let mut m = m.clone();
-            m.id = s.memory.len() as i64 + 1;
+            m.id = i64::try_from(s.memory.len()).map_err(|e| Error::msg(e.to_string()))? + 1;
             s.memory.push(m);
-            Ok(s.memory.len() as i64)
+            i64::try_from(s.memory.len()).map_err(|e| Error::msg(e.to_string()))
         }
 
         fn memory(&self, kind: Option<&str>, limit: usize) -> Result<Vec<MemoryEntry>> {
@@ -897,6 +1033,36 @@ pub mod mem {
 pub mod fs {
     use super::*;
 
+    /// Check before creating directories, including through symlinked parents.
+    /// Both a checkout directory and a linked worktree have a .git entry.
+    pub fn ensure_external_data_path(path: &std::path::Path) -> Result<()> {
+        let absolute = std::path::absolute(path).map_err(|e| Error::msg(e.to_string()))?;
+        for ancestor in absolute.ancestors() {
+            let metadata = match ancestor.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::msg(format!("check data path: {e}"))),
+            };
+            let target = ancestor
+                .canonicalize()
+                .map_err(|e| Error::msg(format!("resolve data path: {e}")))?;
+            for dir in target.ancestors().skip(usize::from(target.is_file())) {
+                if dir.file_name().is_some_and(|name| name == ".git")
+                    || dir
+                        .join(".git")
+                        .try_exists()
+                        .map_err(|e| Error::msg(format!("check checkout: {e}")))?
+                {
+                    return Err(Error::msg("runtime data must be outside Git worktrees"));
+                }
+            }
+            if !metadata.is_symlink() {
+                return Ok(());
+            }
+        }
+        Err(Error::msg("cannot resolve runtime data path"))
+    }
+
     /// Filesystem `ArtifactSink` rooted at a data directory (e.g.
     /// `~/.agentops/artifacts`). Artifact ids are relative paths.
     pub struct FsArtifacts {
@@ -942,6 +1108,7 @@ pub mod fs {
     impl ArtifactSink for FsArtifacts {
         fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {
             let (path, id) = self.contained(name)?;
+            ensure_external_data_path(&path)?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| Error::msg(e.to_string()))?;
             }
@@ -992,7 +1159,7 @@ mod verdict_tests {
 
     #[test]
     fn verdict_folds_worst_severity() {
-        let f = |s: Severity| Finding::new("g", s, "m");
+        let f = |s: Severity| Finding::new("defense", s, "m");
         assert_eq!(Verdict::of(&[]), Verdict::Allow);
         assert_eq!(Verdict::of(&[f(Severity::Info)]), Verdict::Allow);
         assert_eq!(
@@ -1008,10 +1175,10 @@ mod verdict_tests {
     }
 
     #[test]
-    fn coded_high_finding_refuses() {
+    fn non_defense_cannot_refuse_even_with_a_misclassified_finding() {
         let finding = Finding::coded("g", Severity::High, "g.rejected", "no");
         assert_eq!(finding.code.as_deref(), Some("g.rejected"));
-        assert!(Verdict::of(&[finding]).refused());
+        assert_eq!(Verdict::of(&[finding]), Verdict::Warn);
     }
 }
 
@@ -1206,8 +1373,8 @@ mod evidence_tests {
             ts_ms: 1,
         };
         assert!(evidence.is_passing());
-        let digest = evidence.digest();
-        assert_eq!(digest, sha256_hex(evidence.to_json().as_bytes()));
+        let digest = evidence.digest().unwrap();
+        assert_eq!(digest, sha256_hex(evidence.to_json().unwrap().as_bytes()));
         assert!(verification_id_for_digest(&digest).starts_with("verify-"));
         assert_eq!(
             verification_id_for_digest(&digest).len(),

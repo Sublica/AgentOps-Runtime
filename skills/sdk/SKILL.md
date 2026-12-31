@@ -40,8 +40,38 @@ This is an in-memory fixture, not durable production storage. The complete
 cargo run -p aor-runtime --example sdk
 ```
 
+## Dynamic rules in 0.5.0
+
+When upgrading, propagate the results of `VerificationEvidence::to_json()?`
+and `VerificationEvidence::digest()?`. Both methods report serialization
+errors in 0.5.0.
+
+Use `Runtime::load_rules_str(source, false)` or
+`reload_rules_from_path(path, false)` to keep governance decisions on reload.
+Use `list_rules(Some(scope))` to inspect both global and workspace rules.
+An embedded store implements `Store::rule_transaction` over `RuleStorage`.
+Keep SQLite and filesystem artifacts outside Git worktrees.
+
+```rust
+let directives = runtime.observe_signal(&signal)?;
+for directive in directives {
+    if directive.host_target_state.as_deref() == Some("suspended") {
+        // Send the decision request to the host's session controller.
+    }
+}
+runtime.record_turn_resolution(&signal.workspace_scope, &signal.session_key, true)?;
+```
+
+Report resolution once on the following turn. Passing verification already
+reports success. Use `record_auxiliary_review`, `record_human_override` and
+`record_false_positive` for explicit feedback. With `dispatch`, read
+`Finding::directive` for the action, review tail and structural index flag.
+Use `upsert_prior` and `priors` for workspace context. Transfer only
+`export_sanitized_bundle` output via `import_sanitized_bundle`.
+
 ## Rules that keep the contract
 
+- Only defense can refuse. Workflow and runtime rule findings stay advisory.
 - Gates **emit findings; the host enforces** — fail-closed execution is the
   host executor's job (`managed-dispatch`, `outbound-boundary`); a gate
   never blocks your operation itself.
